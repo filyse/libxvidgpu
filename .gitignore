@@ -1,0 +1,32 @@
+# Build trees (do not wipe build-cuda by hand if you still need the cache)
+/build/
+/build-*/
+/out/
+/dist/
+/.cache/
+/.vs/
+/CMakeUserPresets.json
+
+# Local encode leftovers
+*.avi
+*.mkv
+*.mp4
+*.m4v
+*.m4s
+*.y4m
+*.yuv
+*.i420
+*.bin
+*.pdb
+*.ilk
+*.exp
+job_in.yuv
+job_out.avi
+
+# Editor / OS
+Thumbs.db
+Desktop.ini
+*.user
+*.suo
+*~
+.DS_Store

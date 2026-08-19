@@ -1,0 +1,417 @@
+#include "mpeg4_syntax.hpp"
+#include <cmath>
+#include <algorithm>
+#include <cstdint>
+
+namespace xvidgpu {
+
+const int zigzag_8x8[64] = {
+  0,  1,  8, 16,  9,  2,  3, 10,
+  17, 24, 32, 25, 18, 11,  4,  5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13,  6,  7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63
+};
+
+/* ffmpeg ff_mpeg4_DCtab_* : [0]=code, [1]=length */
+static const unsigned char k_dc_lum[13][2] = {
+  { 3, 3 }, { 3, 2 }, { 2, 2 }, { 2, 3 }, { 1, 3 }, { 1, 4 }, { 1, 5 }, { 1, 6 }, { 1, 7 },
+  { 1, 8 }, { 1, 9 }, { 1, 10 }, { 1, 11 },
+};
+static const unsigned char k_dc_chrom[13][2] = {
+  { 3, 2 }, { 2, 2 }, { 1, 2 }, { 1, 3 }, { 1, 4 }, { 1, 5 }, { 1, 6 }, { 1, 7 }, { 1, 8 },
+  { 1, 9 }, { 1, 10 }, { 1, 11 }, { 1, 12 },
+};
+
+static const unsigned char k_intra_MCBPC_code[9] = { 1, 1, 2, 3, 1, 1, 2, 3, 1 };
+static const unsigned char k_intra_MCBPC_bits[9]  = { 1, 3, 3, 3, 4, 6, 6, 6, 9 };
+
+static const unsigned char k_inter_MCBPC_code[28] = {
+  1, 3, 2, 5, 3, 4, 3, 3, 3, 7, 6, 5, 4, 4, 3, 2, 2, 5, 4, 5, 1, 0, 0, 0, 2, 12, 14, 15,
+};
+static const unsigned char k_inter_MCBPC_bits[28] = {
+  1, 4, 4, 6, 5, 8, 8, 7, 3, 7, 7, 9, 6, 9, 9, 9, 3, 7, 7, 8, 9, 0, 0, 0, 11, 13, 13, 13,
+};
+
+static const unsigned char k_cbpy_tab[16][2] = {
+  { 3, 4 }, { 5, 5 }, { 4, 5 }, { 9, 4 }, { 3, 5 }, { 7, 4 }, { 2, 6 },
+  { 11, 4 }, { 2, 5 }, { 3, 6 }, { 5, 4 }, { 10, 4 }, { 4, 4 }, { 8, 4 },
+  { 6, 4 }, { 3, 2 }
+};
+
+static const unsigned char k_mvtab[33][2] = {
+  { 1, 1 }, { 1, 2 }, { 1, 3 }, { 1, 4 }, { 3, 6 }, { 5, 7 },
+  { 4, 7 }, { 3, 7 }, { 11, 9 }, { 10, 9 }, { 9, 9 }, { 17, 10 },
+  { 16, 10 }, { 15, 10 }, { 14, 10 }, { 13, 10 }, { 12, 10 }, { 11, 10 },
+  { 10, 10 }, { 9, 10 }, { 8, 10 }, { 7, 10 }, { 6, 10 }, { 5, 10 },
+  { 4, 10 }, { 7, 11 }, { 6, 11 }, { 5, 11 }, { 4, 11 }, { 3, 11 },
+  { 2, 11 }, { 3, 12 }, { 2, 12 }
+};
+
+static const uint16_t k_intra_vlc[103][2] = {
+  { 0x2, 2 }, { 0x6, 3 }, { 0xf, 4 }, { 0xd, 5 }, { 0xc, 5 },
+  { 0x15, 6 }, { 0x13, 6 }, { 0x12, 6 }, { 0x17, 7 },
+  { 0x1f, 8 }, { 0x1e, 8 }, { 0x1d, 8 }, { 0x25, 9 },
+  { 0x24, 9 }, { 0x23, 9 }, { 0x21, 9 }, { 0x21, 10 },
+  { 0x20, 10 }, { 0xf, 10 }, { 0xe, 10 }, { 0x7, 11 },
+  { 0x6, 11 }, { 0x20, 11 }, { 0x21, 11 }, { 0x50, 12 },
+  { 0x51, 12 }, { 0x52, 12 }, { 0xe, 4 }, { 0x14, 6 },
+  { 0x16, 7 }, { 0x1c, 8 }, { 0x20, 9 }, { 0x1f, 9 },
+  { 0xd, 10 }, { 0x22, 11 }, { 0x53, 12 }, { 0x55, 12 },
+  { 0xb, 5 }, { 0x15, 7 }, { 0x1e, 9 }, { 0xc, 10 },
+  { 0x56, 12 }, { 0x11, 6 }, { 0x1b, 8 }, { 0x1d, 9 },
+  { 0xb, 10 }, { 0x10, 6 }, { 0x22, 9 }, { 0xa, 10 },
+  { 0xd, 6 }, { 0x1c, 9 }, { 0x8, 10 }, { 0x12, 7 },
+  { 0x1b, 9 }, { 0x54, 12 }, { 0x14, 7 }, { 0x1a, 9 },
+  { 0x57, 12 }, { 0x19, 8 }, { 0x9, 10 }, { 0x18, 8 },
+  { 0x23, 11 }, { 0x17, 8 }, { 0x19, 9 }, { 0x18, 9 },
+  { 0x7, 10 }, { 0x58, 12 }, { 0x7, 4 }, { 0xc, 6 },
+  { 0x16, 8 }, { 0x17, 9 }, { 0x6, 10 }, { 0x5, 11 },
+  { 0x4, 11 }, { 0x59, 12 }, { 0xf, 6 }, { 0x16, 9 },
+  { 0x5, 10 }, { 0xe, 6 }, { 0x4, 10 }, { 0x11, 7 },
+  { 0x24, 11 }, { 0x10, 7 }, { 0x25, 11 }, { 0x13, 7 },
+  { 0x5a, 12 }, { 0x15, 8 }, { 0x5b, 12 }, { 0x14, 8 },
+  { 0x13, 8 }, { 0x1a, 8 }, { 0x15, 9 }, { 0x14, 9 },
+  { 0x13, 9 }, { 0x12, 9 }, { 0x11, 9 }, { 0x26, 11 },
+  { 0x27, 11 }, { 0x5c, 12 }, { 0x5d, 12 }, { 0x5e, 12 },
+  { 0x5f, 12 }, { 0x3, 7 },
+};
+static const int8_t k_intra_run[102] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 9, 9, 10, 11, 12, 13, 14,
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+};
+static const int8_t k_intra_level[102] = {
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 1, 2, 3, 4, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 1, 2, 1, 1, 1, 1, 1,
+  1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+};
+
+static const uint16_t k_inter_vlc[103][2] = {
+  { 0x2, 2 }, { 0xf, 4 }, { 0x15, 6 }, { 0x17, 7 },
+  { 0x1f, 8 }, { 0x25, 9 }, { 0x24, 9 }, { 0x21, 10 },
+  { 0x20, 10 }, { 0x7, 11 }, { 0x6, 11 }, { 0x20, 11 },
+  { 0x6, 3 }, { 0x14, 6 }, { 0x1e, 8 }, { 0xf, 10 },
+  { 0x21, 11 }, { 0x50, 12 }, { 0xe, 4 }, { 0x1d, 8 },
+  { 0xe, 10 }, { 0x51, 12 }, { 0xd, 5 }, { 0x23, 9 },
+  { 0xd, 10 }, { 0xc, 5 }, { 0x22, 9 }, { 0x52, 12 },
+  { 0xb, 5 }, { 0xc, 10 }, { 0x53, 12 }, { 0x13, 6 },
+  { 0xb, 10 }, { 0x54, 12 }, { 0x12, 6 }, { 0xa, 10 },
+  { 0x11, 6 }, { 0x9, 10 }, { 0x10, 6 }, { 0x8, 10 },
+  { 0x16, 7 }, { 0x55, 12 }, { 0x15, 7 }, { 0x14, 7 },
+  { 0x1c, 8 }, { 0x1b, 8 }, { 0x21, 9 }, { 0x20, 9 },
+  { 0x1f, 9 }, { 0x1e, 9 }, { 0x1d, 9 }, { 0x1c, 9 },
+  { 0x1b, 9 }, { 0x1a, 9 }, { 0x22, 11 }, { 0x23, 11 },
+  { 0x56, 12 }, { 0x57, 12 }, { 0x7, 4 }, { 0x19, 9 },
+  { 0x5, 11 }, { 0xf, 6 }, { 0x4, 11 }, { 0xe, 6 },
+  { 0xd, 6 }, { 0xc, 6 }, { 0x13, 7 }, { 0x12, 7 },
+  { 0x11, 7 }, { 0x10, 7 }, { 0x1a, 8 }, { 0x19, 8 },
+  { 0x18, 8 }, { 0x17, 8 }, { 0x16, 8 }, { 0x15, 8 },
+  { 0x14, 8 }, { 0x13, 8 }, { 0x18, 9 }, { 0x17, 9 },
+  { 0x16, 9 }, { 0x15, 9 }, { 0x14, 9 }, { 0x13, 9 },
+  { 0x12, 9 }, { 0x11, 9 }, { 0x7, 10 }, { 0x6, 10 },
+  { 0x5, 10 }, { 0x4, 10 }, { 0x24, 11 }, { 0x25, 11 },
+  { 0x26, 11 }, { 0x27, 11 }, { 0x58, 12 }, { 0x59, 12 },
+  { 0x5a, 12 }, { 0x5b, 12 }, { 0x5c, 12 }, { 0x5d, 12 },
+  { 0x5e, 12 }, { 0x5f, 12 }, { 0x3, 7 },
+};
+static const int8_t k_inter_level[102] = {
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4,
+  5, 6, 1, 2, 3, 4, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1,
+  2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 1, 2, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1,
+};
+static const int8_t k_inter_run[102] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+  1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6,
+  6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 12, 13, 14, 15, 16,
+  17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 0, 0, 0, 1, 1, 2,
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+  19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+  35, 36, 37, 38, 39, 40,
+};
+
+int mpeg4_time_increment_bits(unsigned int tir) {
+  if (tir <= 1) return 1;
+  unsigned v = tir - 1;
+  int bits = 0;
+  while (v) {
+    bits++;
+    v >>= 1;
+  }
+  return bits;
+}
+
+void write_xvid_user_data(BitstreamWriter &bs) {
+  static const unsigned char kId[] = {'X', 'v', 'i', 'D', '0', '0', '6', '9'};
+  bs.put_start_code(0xB2);
+  bs.put_bytes(kId, sizeof(kId));
+}
+
+void write_vol(BitstreamWriter &bs, const Mpeg4VolConfig &vol) {
+  const int profile_level = vol.profile_level ? vol.profile_level : 1;
+  const int vo_ver_id = 1;
+  /* 0xF0..0xFF = Advanced Simple. MediaInfo reads this + VOS byte. */
+  const int vo_type = (profile_level >= 0xF0) ? 17 : 1;
+
+  bs.put_start_code(0xB0);
+  bs.put_byte((unsigned char)(profile_level & 0xFF));
+
+  bs.put_start_code(0xB5);
+  bs.put_bits(1, 1);          /* is_visual_object_identifier */
+  bs.put_bits(4, vo_ver_id);
+  bs.put_bits(3, 1);          /* priority */
+  bs.put_bits(4, 1);          /* visual_object_type = video */
+  bs.put_bits(1, 0);          /* video_signal_type = 0 */
+  bs.mpeg4_stuffing();
+
+  bs.put_start_code(0x00);    /* video_object_start_code */
+  bs.put_start_code(0x20);    /* video_object_layer_start_code */
+
+  bs.put_bits(1, 0);          /* random_accessible_vol */
+  bs.put_bits(8, vo_type);
+  bs.put_bits(1, 1);          /* is_object_layer_identifier */
+  bs.put_bits(4, vo_ver_id);
+  bs.put_bits(3, 1);          /* priority */
+  bs.put_bits(4, 1);          /* aspect_ratio_info = 1:1 */
+  bs.put_bits(1, 1);          /* vol_control_parameters */
+  bs.put_bits(2, 1);          /* chroma_format = 4:2:0 */
+  bs.put_bits(1, 1);          /* low_delay */
+  bs.put_bits(1, 0);          /* vbv_parameters */
+  bs.put_bits(2, 0);          /* rectangular */
+  bs.put_bits(1, 1);          /* marker */
+  bs.put_bits(16, vol.time_increment_resolution & 0xFFFF);
+  bs.put_bits(1, 1);          /* marker */
+  if (vol.fixed_vop_time_increment) {
+    bs.put_bits(1, 1);        /* fixed_vop_rate */
+    const int n = mpeg4_time_increment_bits(vol.time_increment_resolution);
+    bs.put_bits(n, vol.fixed_vop_time_increment);
+  } else {
+    bs.put_bits(1, 0);        /* fixed_vop_rate = 0 */
+  }
+  bs.put_bits(1, 1);          /* marker */
+  bs.put_bits(13, vol.width & 0x1FFF);
+  bs.put_bits(1, 1);          /* marker */
+  bs.put_bits(13, vol.height & 0x1FFF);
+  bs.put_bits(1, 1);          /* marker */
+  bs.put_bits(1, 0);          /* progressive */
+  bs.put_bits(1, 1);          /* obmc_disable */
+  bs.put_bits(1, 0);          /* sprite_enable (1 bit, vo_ver_id==1) */
+  bs.put_bits(1, 0);          /* not_8_bit */
+  bs.put_bits(1, 0);          /* quant_type = H.263 */
+  bs.put_bits(1, 1);          /* complexity_estimation_disable */
+  bs.put_bits(1, 1);          /* resync_marker_disable */
+  bs.put_bits(1, 0);          /* data_partitioning */
+  bs.put_bits(1, 0);          /* scalability */
+  bs.mpeg4_stuffing();
+}
+
+void write_vop_header(BitstreamWriter &bs, int coding_type,
+                      unsigned int modulo_time_base, unsigned int vop_time_increment,
+                      int time_increment_bits, int qscale, int fcode) {
+  if (time_increment_bits < 1) time_increment_bits = 1;
+  if (time_increment_bits > 16) time_increment_bits = 16;
+  if (qscale < 1) qscale = 1;
+  if (qscale > 31) qscale = 31;
+  if (fcode < 1) fcode = 1;
+  if (fcode > 7) fcode = 7;
+
+  bs.put_start_code(0xB6);
+  bs.put_bits(2, coding_type & 3);
+  while (modulo_time_base--)
+    bs.put_bits(1, 1);
+  bs.put_bits(1, 0);          /* end of modulo_time_base */
+  bs.put_bits(1, 1);          /* marker */
+  bs.put_bits(time_increment_bits, vop_time_increment & ((1u << time_increment_bits) - 1));
+  bs.put_bits(1, 1);          /* marker */
+  bs.put_bits(1, 1);          /* vop_coded */
+  if (coding_type == 1)
+    bs.put_bits(1, 0);        /* rounding_type */
+  bs.put_bits(3, 0);          /* intra_dc_vlc_thr */
+  bs.put_bits(5, (unsigned)qscale);
+  if (coding_type != 0)
+    bs.put_bits(3, (unsigned)fcode);
+}
+
+void write_mb_intra_header(BitstreamWriter &bs, int cbpc, int cbpy) {
+  cbpc &= 3;
+  cbpy &= 15;
+  bs.put_bits(k_intra_MCBPC_bits[cbpc], k_intra_MCBPC_code[cbpc]);
+  bs.put_bits(1, 0);          /* ac_pred_flag */
+  bs.put_bits(k_cbpy_tab[cbpy][1], k_cbpy_tab[cbpy][0]);
+}
+
+void write_mb_skip(BitstreamWriter &bs) {
+  bs.put_bits(1, 1);
+}
+
+void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy) {
+  cbpc &= 3;
+  cbpy &= 15;
+  bs.put_bits(1, 0);          /* COD = coded */
+  bs.put_bits(k_inter_MCBPC_bits[cbpc], k_inter_MCBPC_code[cbpc]);
+  int cbpy_code = cbpy ^ 0xF;
+  bs.put_bits(k_cbpy_tab[cbpy_code][1], k_cbpy_tab[cbpy_code][0]);
+}
+
+void write_mb_p_intra_header(BitstreamWriter &bs, int cbpc, int cbpy) {
+  cbpc &= 3;
+  cbpy &= 15;
+  bs.put_bits(1, 0);          /* COD = coded */
+  bs.put_bits(k_inter_MCBPC_bits[4 + cbpc], k_inter_MCBPC_code[4 + cbpc]);
+  bs.put_bits(1, 0);          /* ac_pred_flag */
+  bs.put_bits(k_cbpy_tab[cbpy][1], k_cbpy_tab[cbpy][0]);
+}
+
+static int sign_extend(int val, int bits) {
+  const int shift = 32 - bits;
+  return (val << shift) >> shift;
+}
+
+static void write_one_mv(BitstreamWriter &bs, int val, int fcode) {
+  /* H.263 / MPEG-4: VLC, then SIGN, then fcode-1 residual bits (ff_h263_encode_motion). */
+  if (val == 0) {
+    bs.put_bits(k_mvtab[0][1], k_mvtab[0][0]);
+    return;
+  }
+  const int bit_size = fcode - 1;
+  const int range = 1 << bit_size;
+  val = sign_extend(val, 6 + bit_size);
+  int sign = val < 0 ? 1 : 0;
+  int aval = val < 0 ? -val : val;
+  aval--;
+  int code = (aval >> bit_size) + 1;
+  int bits = aval & (range - 1);
+  if (code > 32) code = 32;
+  bs.put_bits(k_mvtab[code][1] + 1, (unsigned)((k_mvtab[code][0] << 1) | sign));
+  if (bit_size)
+    bs.put_bits(bit_size, (unsigned)bits);
+}
+
+void write_motion_vector(BitstreamWriter &bs, int mvd_x, int mvd_y, int fcode) {
+  write_one_mv(bs, mvd_x, fcode);
+  write_one_mv(bs, mvd_y, fcode);
+}
+
+static void write_dc(BitstreamWriter &bs, int level, int is_luma) {
+  if (level > 255) level = 255;
+  if (level < -255) level = -255;
+  int size = 0;
+  unsigned v = (unsigned)(level < 0 ? -level : level);
+  while (v) {
+    v >>= 1;
+    size++;
+  }
+  if (size > 12) size = 12;
+  const unsigned char (*tab)[2] = is_luma ? k_dc_lum : k_dc_chrom;
+  bs.put_bits(tab[size][1], tab[size][0]);
+  if (size > 0) {
+    int l = level;
+    if (l < 0)
+      l = (-level) ^ ((1 << size) - 1);
+    bs.put_bits(size, (unsigned)l);
+  }
+}
+
+static int find_rl(const int8_t *runs, const int8_t *levels, int start, int end, int run, int alevel) {
+  for (int i = start; i < end; i++) {
+    if (runs[i] == run && levels[i] == alevel)
+      return i;
+  }
+  return -1;
+}
+
+static void write_escape3(BitstreamWriter &bs, int last, int run, int level) {
+  if (level > 2047) level = 2047;
+  if (level < -2048) level = -2048;
+  bs.put_bits(7, 3);
+  bs.put_bits(2, 3);
+  bs.put_bits(1, last ? 1 : 0);
+  bs.put_bits(6, (unsigned)run & 63);
+  bs.put_bits(1, 1);
+  bs.put_sbits(12, level);
+  bs.put_bits(1, 1);
+}
+
+static void write_runlevel(BitstreamWriter &bs, int run, int level, int last,
+                           const uint16_t vlc[][2], const int8_t *runs, const int8_t *levels,
+                           int last_start, int ncodes) {
+  const int a = level < 0 ? -level : level;
+  const int start = last ? last_start : 0;
+  const int end = last ? ncodes : last_start;
+  const int idx = find_rl(runs, levels, start, end, run, a);
+  if (idx >= 0) {
+    bs.put_bits(vlc[idx][1], vlc[idx][0]);
+    bs.put_bits(1, level < 0 ? 1 : 0);
+  } else {
+    write_escape3(bs, last, run, level);
+  }
+}
+
+int block_last_ac(const int coeffs[64]) {
+  int last = 0;
+  for (int i = 1; i < 64; i++) {
+    if (coeffs[zigzag_8x8[i]])
+      last = i;
+  }
+  return last;
+}
+
+int block_last_any(const int coeffs[64]) {
+  int last = -1;
+  for (int i = 0; i < 64; i++) {
+    if (coeffs[zigzag_8x8[i]])
+      last = i;
+  }
+  return last;
+}
+
+void write_intra_block_coeffs(BitstreamWriter &bs, const int coeffs[64], int dc_diff, int is_luma) {
+  write_dc(bs, dc_diff, is_luma);
+  const int last = block_last_ac(coeffs);
+  if (last == 0)
+    return;
+  int prev = 0;
+  for (int i = 1; i <= last; i++) {
+    const int level = coeffs[zigzag_8x8[i]];
+    if (!level)
+      continue;
+    const int run = i - prev - 1;
+    write_runlevel(bs, run, level, i == last, k_intra_vlc, k_intra_run, k_intra_level, 67, 102);
+    prev = i;
+  }
+}
+
+void write_inter_block_coeffs(BitstreamWriter &bs, const int coeffs[64]) {
+  const int last = block_last_any(coeffs);
+  if (last < 0)
+    return;
+  int prev = -1;
+  for (int i = 0; i <= last; i++) {
+    const int level = coeffs[zigzag_8x8[i]];
+    if (!level)
+      continue;
+    const int run = i - prev - 1;
+    write_runlevel(bs, run, level, i == last, k_inter_vlc, k_inter_run, k_inter_level, 58, 102);
+    prev = i;
+  }
+}
+
+int mpeg4_pred_dc(int left, int top_left, int top) {
+  if (std::abs(left - top_left) < std::abs(top_left - top))
+    return top;
+  return left;
+}
+
+int mpeg4_encode_dc_diff(int quant_dc, int pred_recon, int dc_scale) {
+  const int pred_q = (pred_recon + (dc_scale >> 1)) / dc_scale;
+  return quant_dc - pred_q;
+}
+
+}  // namespace xvidgpu

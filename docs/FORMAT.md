@@ -1,0 +1,30 @@
+# MPEG-4 Part 2 encoding pipeline (libxvidgpu)
+
+Факт в коде на 0.1.0. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Сейчас в коде
+
+I-VOP и P-VOP. P: CUDA (или CPU) ME → MC → residual → CPU DCT → H.263 quant → VLC → Walken IDCT recon. AVI FourCC XVID. Аудио — отдельный ffmpeg mux MP3.
+
+## Encoding stages
+
+1. **Motion Estimation** — 16×16, range 48, half-pel в битстриме. GPU, если есть device.
+2. **Motion Compensation** — pred по MV, residual = current − pred. CPU SIMD.
+3. **DCT 8×8** — CPU (горячий путь). CUDA-ядро не зовётся: residual уже на хосте.
+4. **Quantization** — `vop_quant` 1–31, H.263 intra/inter.
+5. **Entropy coding** — VLC на CPU. Не переносить на GPU ([ADR-0004](adr/0004-cpu-entropy-gpu-compute.md)).
+6. **Bitstream packing** — VOS/VO/VOL/userdata/VOP/MB.
+
+## Reference
+
+- ISO/IEC 14496-2, ASP.
+- Ориентир совместимости: ffmpeg / XviD читают поток. Не цель — байт-в-байт с libxvid.
+- userdata `XviD0069` → MediaInfo «XviD 69». Это метка, не чужой бинарник.
+
+## Проверка
+
+```bash
+ffmpeg -i encoded.avi -f null -
+```
+
+Сырой поток: `ffmpeg -f m4v -i encoded.bin -f null -`.
