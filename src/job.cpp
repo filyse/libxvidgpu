@@ -552,28 +552,30 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     fr.stride_u = (int)(p.width / 2);
     fr.stride_v = (int)(p.width / 2);
     xvidgpu_output chunk = {};
-    if (xvidgpu_encode(enc, &fr, &chunk) != 0 || !chunk.data || !chunk.size) {
+    if (xvidgpu_encode(enc, &fr, &chunk) != 0) {
       join_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();
       if (out) std::fclose(out);
       return -8;
     }
-    if (want_avi) {
-      if (!avi.write_sample(chunk.data, chunk.size, chunk.keyframe)) {
+    if (chunk.data && chunk.size) {
+      if (want_avi) {
+        if (!avi.write_sample(chunk.data, chunk.size, chunk.keyframe)) {
+          join_pre();
+          xvidgpu_encoder_destroy(enc);
+          close_in();
+          return -9;
+        }
+      } else if (std::fwrite(chunk.data, 1, chunk.size, out) != chunk.size) {
         join_pre();
         xvidgpu_encoder_destroy(enc);
         close_in();
+        std::fclose(out);
         return -9;
       }
-    } else if (std::fwrite(chunk.data, 1, chunk.size, out) != chunk.size) {
-      join_pre();
-      xvidgpu_encoder_destroy(enc);
-      close_in();
-      std::fclose(out);
-      return -9;
+      bytes_out += chunk.size;
     }
-    bytes_out += chunk.size;
     encoded++;
 
     const auto now = std::chrono::steady_clock::now();
@@ -615,9 +617,12 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   }
   join_pre();
 
-  xvidgpu_output tail = {};
-  xvidgpu_flush(enc, &tail);
-  if (tail.data && tail.size) {
+  for (;;) {
+    xvidgpu_output tail = {};
+    if (xvidgpu_flush(enc, &tail) != 0)
+      break;
+    if (!tail.data || !tail.size)
+      break;
     if (want_avi)
       avi.write_sample(tail.data, tail.size, tail.keyframe);
     else

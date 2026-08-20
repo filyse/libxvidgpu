@@ -3,7 +3,7 @@
 | Документ | Зачем |
 |----------|--------|
 | [../CONTEXT.md](../CONTEXT.md) | Словарь: Encoder, VOP, Compatibility, GpuBackend |
-| [STATUS.md](STATUS.md) | Снимок 0.1.0: скорость, инварианты |
+| [STATUS.md](STATUS.md) | Снимок 0.2.0: скорость, инварианты |
 | [PORTABLE.md](PORTABLE.md) | Папка exe+dll+ffmpeg для чужой машины |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Швы, модули, поток кадра |
 | [ROADMAP.md](ROADMAP.md) | P0…P6: что закрыто и что дальше |

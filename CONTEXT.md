@@ -25,7 +25,7 @@ _Avoid_: SPS, sequence header (это H.264)
 _Avoid_: NAL, access unit, packet
 
 **I-VOP / P-VOP / B-VOP**:
-Тип VOP: только intra; предсказание от прошлого; предсказание от прошлого и будущего. Encoder пишет I-VOP и P-VOP. B-VOP нет — не писать BVOP2 в контейнер.
+Тип VOP: только intra; предсказание от прошлого; предсказание от прошлого и будущего. Encoder пишет I/P, и B при `max_bframes>0` (ASP, decode order). MediaInfo BVOP — только если B реально есть.
 _Avoid_: I-frame / P-frame как синонимы синтаксиса (кадр — вход, VOP — выход)
 
 **Macroblock**:

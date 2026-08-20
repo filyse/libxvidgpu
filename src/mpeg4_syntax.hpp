@@ -11,19 +11,26 @@ struct Mpeg4VolConfig {
   unsigned int time_increment_resolution;
   unsigned int fixed_vop_time_increment; /* 0 = variable rate */
   int profile_level;
+  int low_delay; /* 1 = IPPP (no reorder). 0 = B-VOP, decoder must delay refs. */
 };
 
 int mpeg4_time_increment_bits(unsigned int time_increment_resolution);
 
 void write_vol(BitstreamWriter &bs, const Mpeg4VolConfig &vol);
 
-/** ISO user_data 0xB2: "XviD0069" — MediaInfo Writing library = XviD 69. */
-void write_xvid_user_data(BitstreamWriter &bs);
+/** ISO user_data 0xB2: "xvidgpu <ver>" — MediaInfo Writing library. */
+void write_encoder_user_data(BitstreamWriter &bs, const char *version);
 
-/** coding_type: 0 = I, 1 = P. fcode used only for P. qscale is 1..31. */
+/** coding_type: 0 = I, 1 = P, 2 = B. fcode_b used only for B. qscale is 1..31. */
 void write_vop_header(BitstreamWriter &bs, int coding_type,
                       unsigned int modulo_time_base, unsigned int vop_time_increment,
-                      int time_increment_bits, int qscale, int fcode);
+                      int time_increment_bits, int qscale, int fcode, int fcode_b = 4);
+
+/** B-VOP: modb1=1, decoder uses direct MV (colocated, delta 0). */
+void write_mb_b_not_coded(BitstreamWriter &bs);
+
+/** B-VOP coded MB. mb_type: 0 direct, 1 interpolate, 2 backward, 3 forward. */
+void write_mb_b_coded(BitstreamWriter &bs, int mb_type, int cbp);
 
 extern const int zigzag_8x8[64];
 

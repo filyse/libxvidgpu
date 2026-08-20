@@ -1,16 +1,17 @@
-# Snapshot 0.1.0 — 2026-08-20
+# Snapshot 0.2.0 — 2026-08-21
 
 Зафиксированный результат рабочей CUDA-сборки. Не маркетинговый потолок, а то, что прогнано на реальном эпизоде.
 
 ## Что умеет
 
-- I-VOP и P-VOP, GOP `keyint`, 1-pass ABR.
+- I-VOP, P-VOP и B-VOP (`max_bframes`, CLI `--bframes`, по умолчанию 2). GOP `keyint`, 1-pass ABR.
+- VOL `low_delay=0` при B-VOP. Colocated skip на B не пишет бит. Writing library: `xvidgpu <version>`.
 - CUDA ME: один block на MB, step-2 ±48, integer ±1, half-pel на GPU (как CPU, `rounding_type=0`).
 - Encode остаётся программным MPEG-4 Part 2. **NVENC не используется** (Video Encode = 0% — норма, [ADR-0001](adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 - Decode контейнера: ffmpeg NVDEC + `scale_cuda`, иначе CPU. Аудио после видео: MP3 192 kbps 48 kHz (WaveFormatEx / Lavf).
-- Контейнер: AVI FourCC `XVID`. VOL: ASP@L5 `0xF5` на 720×400, userdata `XviD0069`.
+- Контейнер: AVI FourCC `XVID`. VOL: ASP@L5 `0xF5` на 720×400, userdata `xvidgpu <version>`.
 - CLI `xvidgpuC`, GUI `xvidgpuGUI`, C API `xvidgpu.h` / `xvidgpu_encode_file`.
-- Версия `"0.1.0"`. Лицензия MIT.
+- Версия `"0.2.0"`. Лицензия MIT.
 
 ## Скорость (720×400, 1500 kbps, GOP 25)
 
@@ -30,9 +31,9 @@
 - Scene-cut threshold **8000**, не 4000.
 - Skip `COD=1` только если `cbp==0 && dx==0 && dy==0`. MV в битстриме — half-pel.
 - FPS = источник. `fps_num==0` → без ffmpeg `-r`. GUI поле `0` = как в исходнике.
-- Не рисовать фейковый MediaInfo `BVOP2`. B-VOP нет.
+- MediaInfo `BVOP`: да только если `max_bframes>0` и в потоке есть B-VOP. Не рисовать BVOP2 без этого.
 - I-VOP q: пол 4 / потолок 12.
 
 ## Чего нет
 
-B-VOP, VBV, qpel, lavc/ABI libxvid, Vulkan/OpenCL.
+VBV, qpel, lavc/ABI libxvid, Vulkan/OpenCL.

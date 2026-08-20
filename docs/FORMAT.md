@@ -1,6 +1,6 @@
 # MPEG-4 Part 2 encoding pipeline (libxvidgpu)
 
-Факт в коде на 0.1.0. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
+Факт в коде на 0.2.0. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Сейчас в коде
 
@@ -19,7 +19,7 @@ I-VOP и P-VOP. P: CUDA (или CPU) ME → MC → residual → CPU DCT → H.26
 
 - ISO/IEC 14496-2, ASP.
 - Ориентир совместимости: ffmpeg / XviD читают поток. Не цель — байт-в-байт с libxvid.
-- userdata `XviD0069` → MediaInfo «XviD 69». Это метка, не чужой бинарник.
+- userdata `xvidgpu <version>` → MediaInfo Writing library. FourCC в AVI по-прежнему `XVID`.
 
 ## Проверка
 

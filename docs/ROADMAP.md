@@ -2,7 +2,7 @@
 
 Живой план. Снимок фактов — [STATUS.md](STATUS.md). Цель не меняется: Bitstream MPEG-4 Part 2, который читает ffmpeg/XviD, GPU на тяжёлых этапах, API «Frame → байты».
 
-Статус на **2026-08-20** (v0.1.0).
+Статус на **2026-08-21** (v0.2.0).
 
 ## Сейчас
 
@@ -13,10 +13,11 @@
 | CUDA ME + half-pel, stream overlap с scene-cut | **готово** (`build-cuda`, Toolkit 13.3) |
 | DCT/quant/VLC/recon | CPU (OpenMP). GPU DCT в дереве, на 720×400 проигрывает PCIe |
 | AVI XVID + MP3 192k 48 kHz | **готово** |
-| MediaInfo: ASP L5, userdata `XviD0069`, fps источника | **готово**. BVOP = No (честно) |
+| MediaInfo: ASP L5, userdata `xvidgpu`, fps источника | **готово**. BVOP = Yes при `--bframes>0` |
 | CLI / GUI / portable pack | **готово** |
 | Обёртка lavc / ABI libxvid | нет |
-| B-VOP / VBV / qpel | нет |
+| B-VOP | есть при `max_bframes>0` (IBBP, decode order) |
+| VBV / qpel | нет |
 | Vulkan / OpenCL | нет |
 
 P0–P4 закрыты. Следующее — не «выровнять 470 fps», а либо поднять пол тяжёлых сцен, либо B-VOP/качество, либо lavc.
@@ -71,7 +72,7 @@ Vulkan/OpenCL. Начинать только если нужен не-NVIDIA. Li
 Делать по явному запросу, не «заодно»:
 
 1. Поднять пол тяжёлых сцен (~320 → ~400) ценой качества на экшене — только если согласован trade-off.
-2. B-VOP (reorder, два ref). Замедлит кодирование примерно ×1.3–2. Не рисовать BVOP2 в MediaInfo без этого.
+2. B-VOP **есть** (`max_bframes`, CLI `--bframes`). Дальше: меньше ME на B, VBV.
 3. VBV / max bitrate.
 4. lavc / ABI libxvid.
 5. Больше CUDA arch в fatbin, если portable должны крыть старые GPU (сейчас 75 + 89).

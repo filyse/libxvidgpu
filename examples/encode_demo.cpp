@@ -91,8 +91,13 @@ int main(int argc, char **argv) {
     }
   }
 
-  xvidgpu_output tail = {};
-  xvidgpu_flush(enc, &tail);
+  for (;;) {
+    xvidgpu_output tail = {};
+    if (xvidgpu_flush(enc, &tail) != 0 || !tail.data || !tail.size)
+      break;
+    fwrite(tail.data, 1, tail.size, fp);
+    total_bytes += (unsigned int)tail.size;
+  }
   xvidgpu_encoder_destroy(enc);
   fclose(fp);
 

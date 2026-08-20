@@ -21,10 +21,10 @@ NVENC формат XviD не умеет ([ADR-0001](adr/0001-software-gpu-mpeg4-
 |--------|----------|
 | `xvidgpu_encoder_create` | Параметры сессии → Encoder или `NULL` |
 | `xvidgpu_encode` | Frame → Bitstream в `out->data` / `out->size` |
-| `xvidgpu_flush` | Слить отложенные VOP (сейчас no-op, B-VOP нет) |
+| `xvidgpu_flush` | Слить отложенные VOP (B-VOP: якорь, затем B в decode order) |
 | `xvidgpu_encoder_destroy` | Освободить Encoder и GPU |
 | `xvidgpu_encode_file` | Y4M / I420 / контейнер → AVI или elementary |
-| `xvidgpu_version` | `"0.1.0"` |
+| `xvidgpu_version` | `"0.2.0"` |
 | `xvidgpu_backend_name` | `"cuda"` после успешного create, иначе `"cpu"` |
 
 Инварианты:
@@ -56,7 +56,7 @@ NVENC формат XviD не умеет ([ADR-0001](adr/0001-software-gpu-mpeg4-
 
 ### Encoder (`src/encoder.cpp`)
 
-1. Первый кадр — VOL + userdata `XviD0069`.
+1. Первый кадр — VOL + userdata `xvidgpu <version>`.
 2. I или P: `keyint`, нет опоры, или scene-cut (avg colocated SAD > 8000).
 3. P: GPU ME (или CPU fallback) → решение skip / intra / inter → MC → residual → DCT → quant → VLC → recon.
 4. Rate Control задаёт q и extra-intra MB.
@@ -132,6 +132,6 @@ CMake 3.16, C++17, `ENABLE_CUDA` ON. Нет Toolkit — CPU. Windows CUDA: Ninja
 ## Известные разрывы
 
 1. DCT float, не integer XviD. Картинка совместима, коэффициенты не байт-в-байт с libxvid.
-2. Нет B-VOP / VBV / qpel.
+2. Нет VBV / qpel. B-VOP — `max_bframes`.
 3. FPS зависит от сцены (~470 лёгкие / ~320 тяжёлые на 720×400). Это стоимость работы, не баг пайплайна.
 4. Нет lavc wrapper.

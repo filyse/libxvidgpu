@@ -31,6 +31,7 @@ typedef struct xvidgpu_params {
   int profile;   /* MPEG-4 profile, 0 = default */
   int level;     /* MPEG-4 level, 0 = default */
   int keyint;    /* GOP length; 0 = 25 */
+  int max_bframes; /* 0 = IPPP (default). 2 = IBBP. ASP B-VOP, decode-order output. */
 } xvidgpu_params;
 
 /** Input frame: YUV planar (e.g. Y, U, V or I420). */
@@ -71,7 +72,7 @@ XVIDGPU_API int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame,
  */
 XVIDGPU_API int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out);
 
-/** Library version string, e.g. "0.1.0". */
+/** Library version string, e.g. "0.2.0". */
 XVIDGPU_API const char *xvidgpu_version(void);
 
 /** "cuda" if this build linked a working CUDA backend, else "cpu". */

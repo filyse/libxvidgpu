@@ -2,6 +2,8 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 namespace xvidgpu {
 
@@ -148,10 +150,11 @@ int mpeg4_time_increment_bits(unsigned int tir) {
   return bits;
 }
 
-void write_xvid_user_data(BitstreamWriter &bs) {
-  static const unsigned char kId[] = {'X', 'v', 'i', 'D', '0', '0', '6', '9'};
+void write_encoder_user_data(BitstreamWriter &bs, const char *version) {
+  char id[40];
+  std::snprintf(id, sizeof(id), "xvidgpu %s", version && version[0] ? version : "0");
   bs.put_start_code(0xB2);
-  bs.put_bytes(kId, sizeof(kId));
+  bs.put_bytes(reinterpret_cast<const unsigned char *>(id), std::strlen(id));
 }
 
 void write_vol(BitstreamWriter &bs, const Mpeg4VolConfig &vol) {
@@ -182,7 +185,7 @@ void write_vol(BitstreamWriter &bs, const Mpeg4VolConfig &vol) {
   bs.put_bits(4, 1);          /* aspect_ratio_info = 1:1 */
   bs.put_bits(1, 1);          /* vol_control_parameters */
   bs.put_bits(2, 1);          /* chroma_format = 4:2:0 */
-  bs.put_bits(1, 1);          /* low_delay */
+  bs.put_bits(1, vol.low_delay ? 1u : 0u); /* 0 when B-VOPs are used */
   bs.put_bits(1, 0);          /* vbv_parameters */
   bs.put_bits(2, 0);          /* rectangular */
   bs.put_bits(1, 1);          /* marker */
@@ -214,13 +217,15 @@ void write_vol(BitstreamWriter &bs, const Mpeg4VolConfig &vol) {
 
 void write_vop_header(BitstreamWriter &bs, int coding_type,
                       unsigned int modulo_time_base, unsigned int vop_time_increment,
-                      int time_increment_bits, int qscale, int fcode) {
+                      int time_increment_bits, int qscale, int fcode, int fcode_b) {
   if (time_increment_bits < 1) time_increment_bits = 1;
   if (time_increment_bits > 16) time_increment_bits = 16;
   if (qscale < 1) qscale = 1;
   if (qscale > 31) qscale = 31;
   if (fcode < 1) fcode = 1;
   if (fcode > 7) fcode = 7;
+  if (fcode_b < 1) fcode_b = 1;
+  if (fcode_b > 7) fcode_b = 7;
 
   bs.put_start_code(0xB6);
   bs.put_bits(2, coding_type & 3);
@@ -237,6 +242,25 @@ void write_vop_header(BitstreamWriter &bs, int coding_type,
   bs.put_bits(5, (unsigned)qscale);
   if (coding_type != 0)
     bs.put_bits(3, (unsigned)fcode);
+  if (coding_type == 2)
+    bs.put_bits(3, (unsigned)fcode_b);
+}
+
+void write_mb_b_not_coded(BitstreamWriter &bs) {
+  bs.put_bits(1, 1); /* modb1: not coded → direct, cbp=0, delta=0 */
+}
+
+void write_mb_b_coded(BitstreamWriter &bs, int mb_type, int cbp) {
+  if (mb_type < 0) mb_type = 0;
+  if (mb_type > 3) mb_type = 3;
+  cbp &= 63;
+  bs.put_bits(1, 0);                 /* modb1: coded */
+  bs.put_bits(1, cbp ? 0 : 1);       /* modb2: 1 = no cbp */
+  bs.put_bits(mb_type + 1, 1);       /* 1 / 01 / 001 / 0001 */
+  if (cbp)
+    bs.put_bits(6, (unsigned)cbp);
+  if (cbp && mb_type)
+    bs.put_bits(1, 0);               /* dquant=0 */
 }
 
 void write_mb_intra_header(BitstreamWriter &bs, int cbpc, int cbpy) {

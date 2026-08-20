@@ -25,7 +25,7 @@ xvidgpu_flush(enc, &tail);
 xvidgpu_encoder_destroy(enc);
 ```
 
-Версия: `xvidgpu_version()` → `"0.1.0"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
+Версия: `xvidgpu_version()` → `"0.2.0"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
 
 ## Файл + прогресс (как NVEncC)
 
@@ -73,6 +73,7 @@ H.264/HEVC/AV1 по-прежнему NVEncC. `xvidgpuC --codec h264` завер�
 | `fps_num`, `fps_den` | Частота | VOL `time_increment_resolution`. В `encode_file` 0/0 = как в источнике (без `-r`). Сырой YUV без fps → 25/1 |
 | `profile`, `level` | MPEG-4 | `profile≠0` → байт VOL как есть. Иначе auto: QCIF→Simple L1, CIF→Simple L3, иначе Advanced Simple L5 (`0xF5`). `level` 1/2/3 если `profile==0` |
 | `keyint` | Период I-VOP | 0 → 25 |
+| `max_bframes` | B-VOP между I/P | 0 = IPPP. 2 = IBBP. Выход в decode order; `encode` может вернуть size=0, пока копится якорь. Сливать через `xvidgpu_flush`. |
 
 Новые поля добавлять в конец структуры и документировать здесь. Ломать раскладку — только с bump версии библиотеки.
 

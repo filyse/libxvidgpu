@@ -2,20 +2,20 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-Версия **0.1.0** (снимок 2026-08-20). Лицензия [MIT](LICENSE).
+Версия **0.2.0** (снимок 2026-08-21). Лицензия [MIT](LICENSE).
 
 ## Зачем это
 
 Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME на CUDA, DCT/quant/VLC на CPU.
 
-## Что умеет 0.1.0
+## Что умеет 0.2.0
 
-- I-VOP / P-VOP, GOP, 1-pass ABR.
+- I-VOP / P-VOP / B-VOP (`--bframes`, по умолчанию 2; `0` = как 0.1.0 IPPP).
 - CUDA ME (half-pel в битстриме), NVDEC + `scale_cuda` на входе, mux MP3 192 kbps 48 kHz.
 - CLI `xvidgpuC` (лог как у NVEncC) и GUI `xvidgpuGUI`.
 - C API: кадр → байты, или файл → AVI (`xvidgpu_encode_file`).
 
-Не умеет: B-VOP, VBV, qpel, плагин lavc. Подробности и цифры FPS — [docs/STATUS.md](docs/STATUS.md).
+Не умеет: VBV, qpel, плагин lavc. Подробности и цифры FPS — [docs/STATUS.md](docs/STATUS.md).
 
 ## Портативный exe (чужая машина)
 
@@ -43,7 +43,7 @@ cmake --build build-cuda
 
 | Документ | Содержание |
 |----------|------------|
-| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.1.0: скорость, инварианты |
+| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.2.0: скорость, инварианты |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | P0–P4 закрыты; что дальше |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Швы и поток кадра |
 | [docs/API.md](docs/API.md) | Контракт `xvidgpu.h` |

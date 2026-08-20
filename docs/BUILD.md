@@ -89,5 +89,5 @@ powershell -File scripts\pack-portable.ps1
 ## Limitations
 
 - Ширина/высота кратны 16.
-- Нет B-VOP / VBV.
+- B-VOP: `--bframes N`. VBV нет.
 - Video Encode в диспетчере = 0% (не NVENC).

@@ -25,6 +25,10 @@
   "version='6.0.0.0' processorArchitecture='*' " \
   "publicKeyToken='6595b64144ccf1df' language='*'\"")
 
+#ifndef IDI_APP
+#define IDI_APP 101
+#endif
+
 enum {
   ID_IN = 101,
   ID_OUT,
@@ -249,6 +253,7 @@ static void start_encode() {
   args->p = {};
   args->p.bitrate_kbps = get_uint(g.bitrate, 1500);
   args->p.keyint = (int)get_uint(g.gop, 25);
+  args->p.max_bframes = 2;
   args->p.fps_num = get_uint_or_zero(g.fps);
   args->p.fps_den = args->p.fps_num ? 1 : 0;
   args->p.width = get_uint_or_zero(g.w);
@@ -466,7 +471,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
   wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
   wc.lpszClassName = L"xvidgpuGUI";
-  wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+  wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+  wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+  if (!wc.hIcon)
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
   RegisterClassExW(&wc);
 
   const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;

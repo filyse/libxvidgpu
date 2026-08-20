@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 # CMP0104: require explicit CUDA architectures (set early so CUDA targets get it)
 cmake_policy(SET CMP0104 NEW)
-project(libxvidgpu VERSION 0.1.0 LANGUAGES CXX)
+project(libxvidgpu VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -129,7 +129,7 @@ target_include_directories(xvidgpuC PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # Simple test GUI (Win32): file pickers + progress bar
 if(WIN32)
-  add_executable(xvidgpuGUI WIN32 examples/xvidgpuGUI.cpp)
+  add_executable(xvidgpuGUI WIN32 examples/xvidgpuGUI.cpp examples/xvidgpuGUI.rc)
   target_link_libraries(xvidgpuGUI PRIVATE xvidgpu comctl32 comdlg32)
   target_include_directories(xvidgpuGUI PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(MSVC)
@@ -141,6 +141,11 @@ add_executable(test_job tests/test_job.cpp)
 target_link_libraries(test_job PRIVATE xvidgpu)
 target_include_directories(test_job PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME test_job COMMAND test_job)
+
+add_executable(test_bvop tests/test_bvop.cpp)
+target_link_libraries(test_bvop PRIVATE xvidgpu)
+target_include_directories(test_bvop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME test_bvop COMMAND test_bvop)
 
 # Install
 set(_install_runtime xvidgpu xvidgpuC encode_demo)
