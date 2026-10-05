@@ -186,9 +186,8 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
         }
       }
     }
-    /* Half-pel units in the bitstream. Same early-out as CPU refine (SAD < 800). */
     int bhx = fdx * 2, bhy = fdy * 2;
-    if (fsad >= 800) {
+    {
       for (int hy = -1; hy <= 1; hy++) {
         for (int hx = -1; hx <= 1; hx++) {
           if (hx == 0 && hy == 0)

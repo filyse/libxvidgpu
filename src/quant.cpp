@@ -37,11 +37,16 @@ void quantize_intra_h263(float *block, int qscale, int dc_scale) {
     block[i] = (float)quant_ac(block[i], qmul);
 }
 
-void quantize_inter_h263(float *block, int qscale) {
+void quantize_inter_h263(float *block, int qscale, float deadzone) {
   qscale = clamp_qscale(qscale);
-  const int qmul = qscale * 2;
-  for (int i = 0; i < 64; i++)
-    block[i] = (float)quant_ac(block[i], qmul);
+  const float inv = 1.f / (float)(qscale * 2);
+  const float dz = deadzone * (float)qscale;
+  for (int i = 0; i < 64; i++) {
+    const float c = block[i];
+    const float a = (c >= 0.f ? c : -c) - dz;
+    const float lvl = a > 0.f ? std::floor(a * inv) : 0.f;
+    block[i] = c >= 0.f ? lvl : -lvl;
+  }
 }
 
 static void apply_ac_h263(float *block, int start, int qscale) {

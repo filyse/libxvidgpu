@@ -1,34 +1,25 @@
 #include "rate_control.hpp"
+#include <algorithm>
 #include <cmath>
-
-namespace {
-
-int clamp_q(int q, int lo, int hi) {
-  if (q < lo) return lo;
-  if (q > hi) return hi;
-  return q;
-}
-
-}  // namespace
 
 namespace xvidgpu {
 
 void RateControl::init(unsigned bitrate_kbps, unsigned fps_num, unsigned fps_den,
-                       unsigned width, unsigned height, int keyint_in) {
+                       unsigned width, unsigned height, int keyint_in, int bframes_in) {
   keyint = keyint_in > 0 ? keyint_in : 25;
+  bframes = std::max(0, bframes_in);
   frames = 0;
   total_bits = 0;
-  total_budget = 0;
-  gop_bits = 0;
-  overflow = 0;
   min_q = 2;
   max_q = 31;
+  cplx[kI] = cplx[kP] = cplx[kB] = 0;
+  frac_i = 1.0 / keyint;
+  frac_b = (double)bframes / (bframes + 1);
   enabled = bitrate_kbps > 0;
   if (!enabled) {
     q = 8;
+    qf = 8;
     bits_per_frame = 0;
-    i_budget = 0;
-    p_budget = 0;
     return;
   }
 
@@ -37,87 +28,86 @@ void RateControl::init(unsigned bitrate_kbps, unsigned fps_num, unsigned fps_den
   bits_per_frame = ((int64_t)bitrate_kbps * 1000 * (int64_t)fps_den) / (int64_t)fps_num;
   if (bits_per_frame < 1) bits_per_frame = 1;
 
-  const int64_t gop = bits_per_frame * (int64_t)keyint;
-  if (keyint <= 1) {
-    i_budget = bits_per_frame;
-    p_budget = bits_per_frame;
-  } else {
-    /* Intra is expensive; give it half the GOP so I-VOP does not yank q to 31. */
-    i_budget = gop * 50 / 100;
-    if (i_budget < bits_per_frame) i_budget = bits_per_frame;
-    p_budget = (gop - i_budget) / (keyint - 1);
-    if (p_budget < 1) p_budget = 1;
-  }
-
   const double fps = (double)fps_num / (double)fps_den;
+  window = std::max(2 * keyint, (int)std::lround(fps * 8.0));
   const double pixels = (double)width * (double)height * fps;
   const double bpp = pixels > 0.0 ? ((double)bitrate_kbps * 1000.0 / pixels) : 0.2;
   const double safe_bpp = bpp > 1e-6 ? bpp : 0.2;
-  int est = (int)std::lround(0.85 / safe_bpp);
   /* q=31 on a hard scene looks like snow; ABR should overshoot briefly instead. */
-  max_q = (int)std::lround(2.4 / safe_bpp);
-  if (max_q < 14) max_q = 14;
-  if (max_q > 22) max_q = 22;
-  q = clamp_q(est, min_q, max_q);
+  max_q = std::clamp((int)std::lround(2.4 / safe_bpp), 14, 22);
+  qf = std::clamp(0.6 / safe_bpp, (double)min_q, (double)max_q);
+  q = (int)std::lround(qf);
 }
 
 int RateControl::q_for_intra() const {
   if (!enabled)
     return q;
-  /* Floor 4: q=2 I-VOP wastes the GOP. Cap 12: keep a readable refresh. */
-  int qi = q;
-  if (qi < 4) qi = 4;
-  if (qi > 12) qi = 12;
-  return qi;
+  return std::clamp(q, 4, 12);
 }
 
-void RateControl::update(unsigned vop_bits, bool intra) {
+static double b_quant(double qp, int mode) {
+  switch (mode) {
+    case 1: return 1.5 * qp + 1.0;
+    case 2: return qp + std::max(2.0, qp * 0.5);
+    case 3: return 1.25 * qp + 1.5;
+    default: return qp + 2.0;
+  }
+}
+
+int RateControl::q_for_b() const {
+  const int b = (int)std::lround(b_quant(q, b_mode));
+  return std::clamp(b, 2, 31);
+}
+
+/* Average bits per frame at P quant qp for the recent I/P/B mix. The mix is measured, not
+ * assumed: adaptive B-VOPs turn hard motion into runs of P, scene cuts add I. */
+double RateControl::predict_frame_bits(double qp) const {
+  const double fi = std::max(frac_i, 1.0 / keyint);
+  const double qi = std::clamp(qp, 4.0, 12.0);
+  const double qb = std::min(31.0, b_quant(qp, b_mode));
+  return fi * cplx[kI] / qi +
+         (1.0 - fi) * ((1.0 - frac_b) * cplx[kP] / qp + frac_b * cplx[kB] / qb);
+}
+
+void RateControl::update(unsigned vop_bits, int type, int q_used) {
   if (!enabled) return;
-  const int64_t budget = intra ? i_budget : p_budget;
   total_bits += (int64_t)vop_bits;
-  total_budget += budget;
-  if (keyint > 0 && (frames % keyint) == 0)
-    gop_bits = (int64_t)vop_bits;
-  else
-    gop_bits += (int64_t)vop_bits;
   frames++;
 
-  const int64_t drift = total_bits - total_budget;
-  const int64_t equal_target = bits_per_frame * (int64_t)frames;
-  const int64_t equal_drift = total_bits - equal_target;
-  /* I-VOP is allowed to be ~3× a P; do not count that as panic overshoot. */
-  overflow += (int64_t)vop_bits - bits_per_frame;
-  if (intra)
-    overflow -= bits_per_frame * 2;
+  const double c = (double)vop_bits * (double)std::max(1, q_used);
+  const double alpha = type == kI ? 0.5 : 0.3;
+  cplx[type] = cplx[type] > 0 ? (1.0 - alpha) * cplx[type] + alpha * c : c;
+  /* Until a type has been seen, guess it from intra: P ~1/3, B ~1/7 of I at equal q. */
+  if (cplx[kP] <= 0) cplx[kP] = cplx[kI] / 3.0;
+  if (cplx[kB] <= 0) cplx[kB] = (cplx[kP] > 0 ? cplx[kP] : cplx[kI] / 3.0) / 2.5;
+  if (cplx[kI] <= 0) cplx[kI] = cplx[kP] * 3.0;
+  const double beta = 0.08;
+  frac_i += beta * ((type == kI ? 1.0 : 0.0) - frac_i);
+  if (type != kI)
+    frac_b += beta * ((type == kB ? 1.0 : 0.0) - frac_b);
 
-  const int64_t react = bits_per_frame * 6;
-  int step = 0;
-  if (overflow > react && (drift > bits_per_frame || equal_drift > bits_per_frame))
-    step = 1;
-  else if (overflow < -react || equal_drift < -4 * bits_per_frame)
-    step = (overflow < -2 * react) ? -2 : -1;
-  q = clamp_q(q + step, min_q, max_q);
-  overflow = overflow * 7 / 8;
-}
+  const double bpf = (double)bits_per_frame;
+  /* Spread the deficit over `window` frames. Banked savings are capped so an easy intro
+   * does not turn into a long q=2 overshoot later. */
+  double deficit = (double)total_bits - bpf * frames;
+  deficit = std::max(deficit, -bpf * window);
+  const double target = std::clamp(bpf - deficit / window, 0.3 * bpf, 2.5 * bpf);
 
-unsigned RateControl::extra_intra_mbs(unsigned mb_count) const {
-  if (!enabled || frames < 1 || mb_count < 1)
-    return 0;
-  const int gop_pos = keyint > 0 ? (frames % keyint) : 0;
-  int remaining = keyint - gop_pos;
-  if (remaining < 1) remaining = 1;
-  const int64_t gop_target = bits_per_frame * (int64_t)keyint;
-  if (gop_bits >= gop_target * 90 / 100)
-    return 0;
-  const int64_t need_avg = (gop_target - gop_bits) / remaining;
-  const int64_t typical_p = 20000; /* skip-heavy P-VOP */
-  if (need_avg <= typical_p)
-    return 0;
-  const int64_t extra_bytes = (need_avg - typical_p) / 8;
-  unsigned n = (unsigned)(extra_bytes / 80);
-  if (n < 1) n = 1;
-  if (n > mb_count / 2) n = mb_count / 2;
-  return n;
+  double lo = min_q, hi = max_q, sol;
+  if (predict_frame_bits(lo) <= target) {
+    sol = lo;
+  } else if (predict_frame_bits(hi) >= target) {
+    sol = hi;
+  } else {
+    for (int i = 0; i < 24; i++) {
+      const double mid = 0.5 * (lo + hi);
+      (predict_frame_bits(mid) > target ? lo : hi) = mid;
+    }
+    sol = 0.5 * (lo + hi);
+  }
+  const double step = frames <= keyint ? 2.0 : 1.0;
+  qf = std::clamp(sol, qf - step, qf + step);
+  q = std::clamp((int)std::lround(qf), min_q, max_q);
 }
 
 int mpeg4_profile_level_indication(int profile, int level,

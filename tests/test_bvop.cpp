@@ -1,9 +1,12 @@
 /**
  * B-VOP: N input frames with max_bframes=2 must yield N decoded frames
  * and at least one VOP with coding_type=2. ffmpeg must not report Error at MB.
+ * A 29.97 fps case puts B-VOPs across second boundaries (modulo_time_base).
+ * Harsh motion must pick P-VOPs adaptively; forced B there still has to decode.
  */
 #include "xvidgpu.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -12,6 +15,18 @@
 #define popen _popen
 #define pclose _pclose
 #endif
+
+/* Empty value removes the variable. */
+static void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value);
+#else
+  if (*value)
+    setenv(name, value, 1);
+  else
+    unsetenv(name);
+#endif
+}
 
 static int run_cmd(const std::string &cmd, std::string *out) {
   FILE *p = popen(cmd.c_str(), "r");
@@ -43,21 +58,31 @@ static int count_vop_types(const unsigned char *d, unsigned n, int *ni, int *np,
   return *ni + *np + *nb;
 }
 
-int main() {
+struct Case {
+  const char *name;
+  unsigned fps_num, fps_den;
+  int keyint;
+  int nframes;
+  bool smooth; /* small motion: B-VOPs instead of scene-cut I */
+  bool force_b; /* harsh motion picks P adaptively; force B to test B next to cut I-VOPs */
+};
+
+static int run_case(const Case &c) {
   const unsigned w = 160, h = 128;
-  const int nframes = 8;
   xvidgpu_params params = {};
   params.width = w;
   params.height = h;
   params.bitrate_kbps = 800;
-  params.fps_num = 25;
-  params.fps_den = 1;
-  params.keyint = 8;
+  params.fps_num = c.fps_num;
+  params.fps_den = c.fps_den;
+  params.keyint = c.keyint;
   params.max_bframes = 2;
 
+  set_env("XVIDGPU_BT", c.force_b ? "1000000" : "");
   xvidgpu_encoder *enc = xvidgpu_encoder_create(&params);
+  set_env("XVIDGPU_BT", "");
   if (!enc) {
-    std::fprintf(stderr, "FAIL: encoder_create\n");
+    std::fprintf(stderr, "FAIL[%s]: encoder_create\n", c.name);
     return 1;
   }
 
@@ -74,9 +99,13 @@ int main() {
     if (out.keyframe) keys++;
   };
 
-  for (int i = 0; i < nframes; i++) {
-    for (size_t p = 0; p < y.size(); p++)
-      y[p] = (unsigned char)((i * 13 + p * 5) & 255);
+  for (int i = 0; i < c.nframes; i++) {
+    for (size_t p = 0; p < y.size(); p++) {
+      if (c.smooth)
+        y[p] = (unsigned char)(((p % w) * 3 + (p / w) + i * 2) & 255);
+      else
+        y[p] = (unsigned char)((i * 13 + p * 5) & 255);
+    }
     xvidgpu_frame fr = {};
     fr.y = y.data();
     fr.u = u.data();
@@ -86,7 +115,7 @@ int main() {
     fr.stride_v = (int)(w / 2);
     xvidgpu_output out = {};
     if (xvidgpu_encode(enc, &fr, &out) != 0) {
-      std::fprintf(stderr, "FAIL: encode %d\n", i);
+      std::fprintf(stderr, "FAIL[%s]: encode %d\n", c.name, i);
       xvidgpu_encoder_destroy(enc);
       return 1;
     }
@@ -95,7 +124,7 @@ int main() {
   for (;;) {
     xvidgpu_output tail = {};
     if (xvidgpu_flush(enc, &tail) != 0) {
-      std::fprintf(stderr, "FAIL: flush\n");
+      std::fprintf(stderr, "FAIL[%s]: flush\n", c.name);
       xvidgpu_encoder_destroy(enc);
       return 1;
     }
@@ -105,41 +134,73 @@ int main() {
   }
   xvidgpu_encoder_destroy(enc);
 
-  if (emitted != nframes) {
-    std::fprintf(stderr, "FAIL: emitted %d VOPs, want %d\n", emitted, nframes);
+  if (emitted != c.nframes) {
+    std::fprintf(stderr, "FAIL[%s]: emitted %d VOPs, want %d\n", c.name, emitted, c.nframes);
     return 1;
   }
   if (keys < 1) {
-    std::fprintf(stderr, "FAIL: no I-VOP\n");
+    std::fprintf(stderr, "FAIL[%s]: no I-VOP\n", c.name);
     return 1;
   }
 
   int ni = 0, np = 0, nb = 0;
   count_vop_types(stream.data(), (unsigned)stream.size(), &ni, &np, &nb);
+  if (!c.smooth && !c.force_b) {
+    if (nb != 0) {
+      std::fprintf(stderr, "FAIL[%s]: harsh motion should code P, got I=%d P=%d B=%d\n",
+                   c.name, ni, np, nb);
+      return 1;
+    }
+    std::printf("OK[%s]: adaptive B off on harsh motion I=%d P=%d\n", c.name, ni, np);
+    return 0;
+  }
   if (nb < 1) {
-    std::fprintf(stderr, "FAIL: no B-VOP in bitstream (I=%d P=%d B=%d)\n", ni, np, nb);
+    std::fprintf(stderr, "FAIL[%s]: no B-VOP in bitstream (I=%d P=%d B=%d)\n", c.name, ni, np, nb);
     return 1;
   }
 
-  FILE *f = std::fopen("bvop.bin", "wb");
+  const std::string bin = std::string("bvop_") + c.name + ".bin";
+  FILE *f = std::fopen(bin.c_str(), "wb");
   if (!f) {
-    std::fprintf(stderr, "FAIL: write bvop.bin\n");
+    std::fprintf(stderr, "FAIL[%s]: write %s\n", c.name, bin.c_str());
     return 1;
   }
   std::fwrite(stream.data(), 1, stream.size(), f);
   std::fclose(f);
 
   std::string dec;
-  const int rc = run_cmd(
-      "ffmpeg -hide_banner -v error -f m4v -i bvop.bin -frames:v 8 -f null - 2>&1", &dec);
+  int rc = run_cmd("ffmpeg -hide_banner -v error -f m4v -i " + bin + " -f null - 2>&1", &dec);
   if (rc != 0 || dec.find("Error") != std::string::npos ||
       dec.find("damaged") != std::string::npos ||
       dec.find("slice end not reached") != std::string::npos) {
-    std::fprintf(stderr, "FAIL: ffmpeg decode rc=%d\n%s\n", rc, dec.c_str());
+    std::fprintf(stderr, "FAIL[%s]: ffmpeg decode rc=%d\n%s\n", c.name, rc, dec.c_str());
     return 1;
   }
 
-  std::printf("OK: B-VOP I=%d P=%d B=%d, %u bytes, ffmpeg decoded %d\n",
-              ni, np, nb, (unsigned)stream.size(), nframes);
+  std::string probe;
+  rc = run_cmd("ffprobe -v error -f m4v -count_frames -select_streams v:0 "
+               "-show_entries stream=nb_read_frames -of csv=p=0 " + bin + " 2>&1", &probe);
+  const int decoded = std::atoi(probe.c_str());
+  if (rc != 0 || decoded != c.nframes) {
+    std::fprintf(stderr, "FAIL[%s]: ffmpeg decoded %d frames, want %d\n%s\n",
+                 c.name, decoded, c.nframes, probe.c_str());
+    return 1;
+  }
+
+  std::printf("OK[%s]: B-VOP I=%d P=%d B=%d, %u bytes, ffmpeg decoded %d\n",
+              c.name, ni, np, nb, (unsigned)stream.size(), decoded);
+  return 0;
+}
+
+int main() {
+  const Case cases[] = {
+    {"harsh25", 25, 1, 8, 8, false, true},
+    {"harsh_adapt", 25, 1, 8, 8, false, false},
+    {"ntsc", 2997, 100, 25, 90, true, false},
+  };
+  for (const Case &c : cases) {
+    if (run_case(c) != 0)
+      return 1;
+  }
   return 0;
 }

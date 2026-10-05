@@ -89,7 +89,7 @@ static const int8_t k_intra_run[102] = {
 static const int8_t k_intra_level[102] = {
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 1, 2, 3, 4, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 1, 2, 1, 1, 1, 1, 1,
-  1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 };
 
 static const uint16_t k_inter_vlc[103][2] = {
@@ -343,13 +343,62 @@ static void write_dc(BitstreamWriter &bs, int level, int is_luma) {
   }
 }
 
-static int find_rl(const int8_t *runs, const int8_t *levels, int start, int end, int run, int alevel) {
-  for (int i = start; i < end; i++) {
-    if (runs[i] == run && levels[i] == alevel)
-      return i;
+namespace {
+
+constexpr int kLutLevels = 64;
+
+/* [last][run][|level|] → VLC without the sign bit. len 0: needs escape mode 3. */
+struct RlLut {
+  uint32_t code[2][64][kLutLevels];
+  uint8_t len[2][64][kLutLevels];
+};
+
+RlLut build_rl_lut(const uint16_t vlc[][2], const int8_t *runs, const int8_t *levels,
+                   int last_start, int n) {
+  RlLut t;
+  std::memset(&t, 0, sizeof(t));
+  int idx[2][64][kLutLevels];
+  int max_level[2][64] = {};
+  int max_run[2][kLutLevels] = {};
+  std::memset(idx, -1, sizeof(idx));
+  for (int i = 0; i < n; i++) {
+    const int last = i >= last_start ? 1 : 0;
+    const int run = runs[i], level = levels[i];
+    idx[last][run][level] = i;
+    max_level[last][run] = std::max(max_level[last][run], level);
+    max_run[last][level] = std::max(max_run[last][level], run);
   }
-  return -1;
+  const uint32_t esc = vlc[n][0];
+  const int esc_len = vlc[n][1];
+  for (int last = 0; last < 2; last++) {
+    for (int run = 0; run < 64; run++) {
+      for (int level = 1; level < kLutLevels; level++) {
+        int i = idx[last][run][level];
+        if (i >= 0) {
+          t.code[last][run][level] = vlc[i][0];
+          t.len[last][run][level] = (uint8_t)vlc[i][1];
+          continue;
+        }
+        /* Escape 1: level offset by LMAX(last, run). */
+        const int level1 = level - max_level[last][run];
+        if (level1 >= 1 && (i = idx[last][run][level1]) >= 0) {
+          t.code[last][run][level] = (((esc << 1) | 0u) << vlc[i][1]) | vlc[i][0];
+          t.len[last][run][level] = (uint8_t)(esc_len + 1 + vlc[i][1]);
+          continue;
+        }
+        /* Escape 2: run offset by RMAX(last, level) + 1. */
+        const int run1 = run - max_run[last][level] - 1;
+        if (run1 >= 0 && (i = idx[last][run1][level]) >= 0) {
+          t.code[last][run][level] = (((esc << 2) | 2u) << vlc[i][1]) | vlc[i][0];
+          t.len[last][run][level] = (uint8_t)(esc_len + 2 + vlc[i][1]);
+        }
+      }
+    }
+  }
+  return t;
 }
+
+}  // namespace
 
 static void write_escape3(BitstreamWriter &bs, int last, int run, int level) {
   if (level > 2047) level = 2047;
@@ -363,19 +412,27 @@ static void write_escape3(BitstreamWriter &bs, int last, int run, int level) {
   bs.put_bits(1, 1);
 }
 
-static void write_runlevel(BitstreamWriter &bs, int run, int level, int last,
-                           const uint16_t vlc[][2], const int8_t *runs, const int8_t *levels,
-                           int last_start, int ncodes) {
+static const RlLut &intra_lut() {
+  static const RlLut t = build_rl_lut(k_intra_vlc, k_intra_run, k_intra_level, 67, 102);
+  return t;
+}
+
+static const RlLut &inter_lut() {
+  static const RlLut t = build_rl_lut(k_inter_vlc, k_inter_run, k_inter_level, 58, 102);
+  return t;
+}
+
+static inline void write_runlevel(BitstreamWriter &bs, const RlLut &t, int run, int level,
+                                  int last) {
   const int a = level < 0 ? -level : level;
-  const int start = last ? last_start : 0;
-  const int end = last ? ncodes : last_start;
-  const int idx = find_rl(runs, levels, start, end, run, a);
-  if (idx >= 0) {
-    bs.put_bits(vlc[idx][1], vlc[idx][0]);
-    bs.put_bits(1, level < 0 ? 1 : 0);
-  } else {
-    write_escape3(bs, last, run, level);
+  if (a < kLutLevels) {
+    const int n = t.len[last][run][a];
+    if (n) {
+      bs.put_bits(n + 1, (t.code[last][run][a] << 1) | (level < 0 ? 1u : 0u));
+      return;
+    }
   }
+  write_escape3(bs, last, run, level);
 }
 
 int block_last_ac(const int coeffs[64]) {
@@ -401,13 +458,14 @@ void write_intra_block_coeffs(BitstreamWriter &bs, const int coeffs[64], int dc_
   const int last = block_last_ac(coeffs);
   if (last == 0)
     return;
+  const RlLut &t = intra_lut();
   int prev = 0;
   for (int i = 1; i <= last; i++) {
     const int level = coeffs[zigzag_8x8[i]];
     if (!level)
       continue;
     const int run = i - prev - 1;
-    write_runlevel(bs, run, level, i == last, k_intra_vlc, k_intra_run, k_intra_level, 67, 102);
+    write_runlevel(bs, t, run, level, i == last ? 1 : 0);
     prev = i;
   }
 }
@@ -416,13 +474,14 @@ void write_inter_block_coeffs(BitstreamWriter &bs, const int coeffs[64]) {
   const int last = block_last_any(coeffs);
   if (last < 0)
     return;
+  const RlLut &t = inter_lut();
   int prev = -1;
   for (int i = 0; i <= last; i++) {
     const int level = coeffs[zigzag_8x8[i]];
     if (!level)
       continue;
     const int run = i - prev - 1;
-    write_runlevel(bs, run, level, i == last, k_inter_vlc, k_inter_run, k_inter_level, 58, 102);
+    write_runlevel(bs, t, run, level, i == last ? 1 : 0);
     prev = i;
   }
 }

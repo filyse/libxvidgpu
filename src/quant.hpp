@@ -11,7 +11,8 @@ int mpeg4_c_dc_scale(int qscale);
 void quantize_intra_h263(float *block, int qscale, int dc_scale);
 void dequant_intra_h263(float *block, int qscale, int dc_scale);
 
-void quantize_inter_h263(float *block, int qscale);
+/** Inter: level = (|c| - deadzone*q) / (2q). XviD uses deadzone 0.5. */
+void quantize_inter_h263(float *block, int qscale, float deadzone);
 void dequant_inter_h263(float *block, int qscale);
 
 }  // namespace xvidgpu

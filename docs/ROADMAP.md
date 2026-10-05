@@ -2,7 +2,7 @@
 
 Живой план. Снимок фактов — [STATUS.md](STATUS.md). Цель не меняется: Bitstream MPEG-4 Part 2, который читает ffmpeg/XviD, GPU на тяжёлых этапах, API «Frame → байты».
 
-Статус на **2026-08-21** (v0.2.0).
+Статус на **2026-10-05** (v0.3.0).
 
 ## Сейчас
 
@@ -16,7 +16,8 @@
 | MediaInfo: ASP L5, userdata `xvidgpu`, fps источника | **готово**. BVOP = Yes при `--bframes>0` |
 | CLI / GUI / portable pack | **готово** |
 | Обёртка lavc / ABI libxvid | нет |
-| B-VOP | есть при `max_bframes>0` (IBBP, decode order) |
+| B-VOP | есть при `max_bframes>0` (decode order, число B адаптивное по движению) |
+| Качество vs libxvid | VMAF на уровне (BD-rate −0.4%), PSNR +5.6% — [STATUS.md](STATUS.md) |
 | VBV / qpel | нет |
 | Vulkan / OpenCL | нет |
 
@@ -51,7 +52,7 @@ GOP IPPP, реконструкция, half-pel MV, skip только при ну
 
 ## P2 — Rate Control  ✅
 
-1-pass ABR, `test_ratecontrol` ±30%. Auto profile: QCIF Simple L1, CIF Simple L3, иначе ASP L5 `0xF5`. VBV нет.
+1-pass ABR: модель bits·q по типам VOP и измеренная смесь I/P/B. `test_ratecontrol`: без перелёта >30%, размер растёт с целью. Auto profile: QCIF Simple L1, CIF Simple L3, иначе ASP L5 `0xF5`. VBV нет.
 
 ## P3 — GPU pipeline  ✅ (ME)
 
@@ -72,7 +73,7 @@ Vulkan/OpenCL. Начинать только если нужен не-NVIDIA. Li
 Делать по явному запросу, не «заодно»:
 
 1. Поднять пол тяжёлых сцен (~320 → ~400) ценой качества на экшене — только если согласован trade-off.
-2. B-VOP **есть** (`max_bframes`, CLI `--bframes`). Дальше: меньше ME на B, VBV.
+2. B-VOP **есть** (`max_bframes`, CLI `--bframes`, адаптивное число). Дальше: AC prediction в I-VOP (разрыв по PSNR), ME для B на GPU, VBV.
 3. VBV / max bitrate.
 4. lavc / ABI libxvid.
 5. Больше CUDA arch в fatbin, если portable должны крыть старые GPU (сейчас 75 + 89).

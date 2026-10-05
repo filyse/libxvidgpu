@@ -2,15 +2,16 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-Версия **0.2.0** (снимок 2026-08-21). Лицензия [MIT](LICENSE).
+Версия **0.3.0** (снимок 2026-10-05). Лицензия [MIT](LICENSE).
 
 ## Зачем это
 
 Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME на CUDA, DCT/quant/VLC на CPU.
 
-## Что умеет 0.2.0
+## Что умеет 0.3.0
 
-- I-VOP / P-VOP / B-VOP (`--bframes`, по умолчанию 2; `0` = как 0.1.0 IPPP).
+- I-VOP / P-VOP / B-VOP (`--bframes` — максимум B подряд, по умолчанию 2; `0` = IPPP). Число B адаптивное: на резком движении кадр идёт как P, как в XviD.
+- Качество на уровне libxvid при той же скорости: BD-rate по VMAF −0.4% против libxvid на бенче ([docs/STATUS.md](docs/STATUS.md)).
 - CUDA ME (half-pel в битстриме), NVDEC + `scale_cuda` на входе, mux MP3 192 kbps 48 kHz.
 - CLI `xvidgpuC` (лог как у NVEncC) и GUI `xvidgpuGUI`.
 - C API: кадр → байты, или файл → AVI (`xvidgpu_encode_file`).
@@ -30,10 +31,10 @@ Windows 10/11 x64. NVIDIA-драйвер — для CUDA ME и NVDEC; без н�
 
 ## Сборка из исходников
 
-Нужны CMake 3.16+, VS 2022 Build Tools, CUDA Toolkit 13.3. **Не гоняй `build.ps1` каждый раз** — он сносит кэш.
+Нужны CMake 3.16+, VS 2022 Build Tools, CUDA Toolkit 13.3. **Не гоняй `build.ps1` каждый раз** — он сносит кэш и пишет в каталог `build/`, не в `build-cuda/`.
 
 ```powershell
-# один раз: vcvars64 + cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=...\v13.3
+# CUDA вручную (инкремент): vcvars64 + cmake -G Ninja -B build-cuda ...
 cmake --build build-cuda
 ```
 
@@ -43,7 +44,7 @@ cmake --build build-cuda
 
 | Документ | Содержание |
 |----------|------------|
-| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.2.0: скорость, инварианты |
+| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.3.0: скорость, качество, инварианты |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | P0–P4 закрыты; что дальше |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Швы и поток кадра |
 | [docs/API.md](docs/API.md) | Контракт `xvidgpu.h` |

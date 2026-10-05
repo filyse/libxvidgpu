@@ -72,7 +72,7 @@ XVIDGPU_API int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame,
  */
 XVIDGPU_API int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out);
 
-/** Library version string, e.g. "0.2.0". */
+/** Library version string, e.g. "0.3.0". */
 XVIDGPU_API const char *xvidgpu_version(void);
 
 /** "cuda" if this build linked a working CUDA backend, else "cpu". */

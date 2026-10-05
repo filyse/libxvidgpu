@@ -25,7 +25,7 @@ xvidgpu_flush(enc, &tail);
 xvidgpu_encoder_destroy(enc);
 ```
 
-Версия: `xvidgpu_version()` → `"0.2.0"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
+Версия: `xvidgpu_version()` → `"0.3.0"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
 
 ## Файл + прогресс (как NVEncC)
 
