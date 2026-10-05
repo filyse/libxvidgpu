@@ -1,4 +1,4 @@
-# Snapshot 0.4.0 — 2026-10-05
+# Snapshot 0.4.1 — 2026-10-05
 
 Зафиксированный результат рабочей CUDA-сборки. Не маркетинговый потолок, а то, что прогнано на реальном материале.
 
@@ -19,7 +19,7 @@
 - Decode контейнера: ffmpeg NVDEC + `scale_cuda`, иначе CPU. Аудио после видео: MP3 192 kbps 48 kHz (WaveFormatEx / Lavf).
 - Контейнер: AVI FourCC `XVID`. VOL: ASP@L5 `0xF5` на 720×400, userdata `xvidgpu <version>`.
 - CLI `xvidgpuC`, GUI `xvidgpuGUI`, C API `xvidgpu.h` / `xvidgpu_encode_file`.
-- Версия `"0.4.0"`. Лицензия MIT.
+- Версия `"0.4.1"`. Лицензия MIT. Патч к 0.4.0: NTSC 23.976 как `24000/1001` и в VOL, и в AVI.
 
 ## Качество vs xvid_encraw 2-pass (720×400, GOP 100, max 2 B)
 
@@ -60,7 +60,7 @@ VMAF на лёгких клипах у обоих упирается в пото
 - CBPY xor `0xF` только на inter. `ac_pred=0`.
 - Scene-cut threshold **8000**, не 4000.
 - Skip `COD=1` только если `cbp==0 && dx==0 && dy==0`. MV в битстриме — half-pel.
-- FPS = источник. `fps_num==0` → без ffmpeg `-r`. GUI поле `0` = как в исходнике.
+- FPS = источник, NTSC 23.976 пишется как **24000/1001** и в AVI, и в VOL (не 23976/1000). `fps_num==0` → без ffmpeg `-r`. GUI поле `0` = как в исходнике.
 - MediaInfo `BVOP`: да только если `max_bframes>0` и в потоке есть B-VOP. Не рисовать BVOP2 без этого.
 - Direct MV: при нулевой delta backward = `col·(trb−trd)/trd`, не `fwd − col` (так считает декодер).
 - I-VOP q: пол 2 / потолок 12. P q_min 1. GOP по умолчанию 100.

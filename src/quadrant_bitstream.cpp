@@ -4,21 +4,6 @@
 
 namespace xvidgpu {
 
-void BitstreamWriter::put_bits(int n, unsigned int v) {
-  assert(n >= 0 && n <= 32);
-  while (n > 0) {
-    if (buf_.empty() || bit_pos_ == 8) {
-      buf_.push_back(0);
-      bit_pos_ = 0;
-    }
-    int take = std::min(n, 8 - (int)bit_pos_);
-    unsigned int mask = (1u << take) - 1;
-    buf_.back() |= ((v >> (n - take)) & mask) << (8 - (int)bit_pos_ - take);
-    bit_pos_ += take;
-    n -= take;
-  }
-}
-
 void BitstreamWriter::put_bits1() { put_bits(1, 1); }
 void BitstreamWriter::put_bits0() { put_bits(1, 0); }
 
@@ -75,6 +60,21 @@ void BitstreamWriter::put_bytes(const unsigned char *data, size_t n) {
 void BitstreamWriter::put_sbits(int n, int value) {
   unsigned int mask = (1u << n) - 1;
   put_bits(n, (unsigned int)value & mask);
+}
+
+void BitstreamWriter::append(const BitstreamWriter &o) {
+  if (o.buf_.empty())
+    return;
+  const unsigned char *p = o.buf_.data();
+  const size_t full = o.buf_.size() - 1;
+  size_t i = 0;
+  for (; i + 4 <= full; i += 4)
+    put_bits(32, ((unsigned)p[i] << 24) | ((unsigned)p[i + 1] << 16) |
+                 ((unsigned)p[i + 2] << 8) | p[i + 3]);
+  for (; i < full; i++)
+    put_bits(8, p[i]);
+  const int tail = o.bit_pos_ == 0 ? 8 : (int)o.bit_pos_;
+  put_bits(tail, (unsigned)p[full] >> (8 - tail));
 }
 
 void BitstreamWriter::mpeg4_stuffing() {

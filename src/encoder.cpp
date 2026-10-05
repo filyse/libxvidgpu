@@ -17,6 +17,7 @@
 #include <memory>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <emmintrin.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -32,6 +33,40 @@ struct xvidgpu_encoder {
 };
 
 namespace xvidgpu {
+
+/* XVIDGPU_PROF=1: wall time per encoder stage, printed when the encoder is destroyed. */
+enum ProfStage {
+  kProfIngest, kProfMotion, kProfI, kProfPMe, kProfPChroma, kProfPRd, kProfPSel, kProfPVlc, kProfPRec,
+  kProfBMe, kProfBChroma, kProfBCand, kProfBSel, kProfBPred, kProfBDct, kProfBVlc, kProfTotal,
+  kProfN
+};
+static const char *const kProfName[kProfN] = {
+  "ingest copy", "motion_score", "I-VOP", "P me", "P chroma refine", "P rd eval", "P select+mc",
+  "P vlc", "P recon+upload", "B me", "B chroma refine", "B cand", "B select", "B pred+resid",
+  "B dct+quant", "B vlc", "encode total"};
+static double g_prof[kProfN];
+static bool g_prof_on = std::getenv("XVIDGPU_PROF") != nullptr;
+
+struct ProfScope {
+  int id;
+  std::chrono::steady_clock::time_point t0;
+  explicit ProfScope(int i) : id(i), t0(std::chrono::steady_clock::now()) {}
+  void lap(int next) {
+    const auto t1 = std::chrono::steady_clock::now();
+    g_prof[id] += std::chrono::duration<double>(t1 - t0).count();
+    t0 = t1;
+    id = next;
+  }
+  ~ProfScope() { lap(id); }
+};
+
+static void prof_report() {
+  if (!g_prof_on || g_prof[kProfTotal] <= 0)
+    return;
+  for (int i = 0; i < kProfN; i++)
+    std::fprintf(stderr, "prof %-16s %8.3f s %5.1f%%\n", kProfName[i], g_prof[i],
+                 100.0 * g_prof[i] / g_prof[kProfTotal]);
+}
 
 struct PendingPic {
   std::vector<unsigned char> y, u, v;
@@ -75,6 +110,18 @@ struct EncoderImpl {
   int stat_skip = 0, stat_intra = 0, stat_inter = 0;
   int64_t stat_sad = 0, stat_absmv = 0;
   bool gpu_ref_ready = false;
+  /* B-VOPs of the group being coded; bit i of b_gpu_fwd / b_gpu_both: slot i has forward /
+   * both directions of GPU ME queued. */
+  const PendingPic *b_group[GpuBackend::kBSlots] = {};
+  int b_group_n = 0;
+  int b_slot = -1;
+  bool b_fwd_tried = false;
+  unsigned b_gpu_fwd = 0, b_gpu_both = 0;
+  std::vector<float> intra_blocks;
+  /* Intra MB levels, DC diffs and cbp between DC prediction and the row-parallel VLC. */
+  std::vector<int> intra_levels, intra_dcd, intra_cbp;
+  /* One writer per MB row; rows are written in parallel and appended in order. */
+  std::vector<BitstreamWriter> row_bs;
   bool env_dc_only = false;
   bool env_cpu_me = false;
   bool env_mv0 = false;
@@ -142,8 +189,8 @@ static int choose_thread_count() {
   int n = (int)std::thread::hardware_concurrency();
   if (n > 2)
     n -= 1;
-  if (n > 8)
-    n = 8;
+  if (n > 16)
+    n = 16;
   if (n < 1)
     n = 1;
   return n;
@@ -158,16 +205,13 @@ static void parallel_range(int nthreads, int count, Fn &&fn) {
     return;
   }
 #ifdef _OPENMP
-#pragma omp parallel num_threads(nthreads)
-  {
-    const int tid = omp_get_thread_num();
-    const int nt = omp_get_num_threads();
-    const int chunk = (count + nt - 1) / nt;
-    const int a = tid * chunk;
-    const int b = std::min(count, a + chunk);
-    if (a < b)
-      fn(a, b);
-  }
+  /* MB cost varies by orders of magnitude (skip vs RD intra): equal static slices leave
+   * threads idle behind the one that got the detailed area. */
+  const int grain = std::max(1, count / (nthreads * 8));
+  const int nchunks = (count + grain - 1) / grain;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
+  for (int c = 0; c < nchunks; c++)
+    fn(c * grain, std::min(count, (c + 1) * grain));
 #else
   const int nt = std::min(nthreads, count);
   std::vector<std::thread> th;
@@ -340,7 +384,8 @@ static int mv_cost(int sad, int dx, int dy, int px, int py, int q) {
 
 /* Hexagon + diamond, ±range px. Coarse steps first so fast motion is not a 1-pel walk. */
 static void me_cpu(const unsigned char *cur, const unsigned char *ref,
-                   int w, int h, int stride, int *mv, int *sad_out, int range, int qscale) {
+                   int w, int h, int stride, int *mv, int *sad_out, int range, int qscale,
+                   int nthreads = 1) {
   static const int kDia[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
   static const int kHex[6][2] = {{2, 0}, {-2, 0}, {1, 2}, {-1, 2}, {1, -2}, {-1, -2}};
   static const int kCoarse[20][2] = {
@@ -350,7 +395,11 @@ static void me_cpu(const unsigned char *cur, const unsigned char *ref,
   const int mb_w = w / 16, mb_h = h / 16;
   /* q-scaled early-out becomes a no-search skip at q=31 (24*31=744). Cap it. */
   const int good_enough = std::min(16 * (qscale > 0 ? qscale : 8), 240);
-  for (int my = 0; my < mb_h; my++) {
+  /* nthreads > 1: rows run in parallel, so a row starts from a zero predictor instead of the
+   * row above. */
+  const bool row_par = nthreads > 1;
+  parallel_range(nthreads, mb_h, [&](int ra, int rb) {
+  for (int my = ra; my < rb; my++) {
     for (int mx = 0; mx < mb_w; mx++) {
       const int bx = mx * 16, by = my * 16;
       const int min_dx = std::max(-bx, -range);
@@ -361,7 +410,7 @@ static void me_cpu(const unsigned char *cur, const unsigned char *ref,
       if (mx > 0) {
         pred_x = mv[(my * mb_w + mx - 1) * 2 + 0];
         pred_y = mv[(my * mb_w + mx - 1) * 2 + 1];
-      } else if (my > 0) {
+      } else if (my > 0 && !row_par) {
         pred_x = mv[((my - 1) * mb_w + mx) * 2 + 0];
         pred_y = mv[((my - 1) * mb_w + mx) * 2 + 1];
       }
@@ -418,6 +467,7 @@ static void me_cpu(const unsigned char *cur, const unsigned char *ref,
         sad_out[my * mb_w + mx] = best_sad;
     }
   }
+  });
 }
 
 static void me_hpel_refine(const unsigned char *cur, const unsigned char *ref,
@@ -547,11 +597,13 @@ static void store_dc_invalid(EncoderImpl *impl, int mx, int my) {
   impl->dc_cr[(my + 1) * sw + (mx + 1)] = 1024;
 }
 
-static void predict_and_write_intra(EncoderImpl *impl, BitstreamWriter &bs,
-                                    int coeffs[6][64], int mx, int my, bool p_vop) {
+/* DC prediction reads the left/top neighbours' DC, so it runs in raster order; the VLC
+ * (write_intra_coded) can then run on any thread. Stores the clamped DC level in coeffs and
+ * returns cbp. */
+static int predict_intra_dc(EncoderImpl *impl, int coeffs[6][64], int mx, int my,
+                            int dc_diff[6]) {
   const int sl = impl->dc_lum_stride;
   int cbp = 0;
-  int dc_diff[6];
   int recon_dc[6];
 
   const int y_scale = mpeg4_y_dc_scale(impl->qscale);
@@ -612,16 +664,57 @@ static void predict_and_write_intra(EncoderImpl *impl, BitstreamWriter &bs,
     if (block_last_ac(coeffs[i]) > 0)
       cbp |= 1 << (5 - i);
   }
+  return cbp;
+}
 
-  const int cbpc = cbp & 3;
-  const int cbpy = cbp >> 2;
+static void write_intra_coded(BitstreamWriter &bs, const int coeffs[6][64], const int dc_diff[6],
+                              int cbp, bool p_vop) {
   if (p_vop)
-    write_mb_p_intra_header(bs, cbpc, cbpy);
+    write_mb_p_intra_header(bs, cbp & 3, cbp >> 2);
   else
-    write_mb_intra_header(bs, cbpc, cbpy);
-
+    write_mb_intra_header(bs, cbp & 3, cbp >> 2);
   for (int i = 0; i < 6; i++)
     write_intra_block_coeffs(bs, coeffs[i], dc_diff[i], i < 4);
+}
+
+/* Writes each MB row into its own writer in parallel, then appends the rows to impl->bs. */
+template <class F>
+static void write_rows(EncoderImpl *impl, F &&write_row) {
+  const int rows = (int)impl->mb_h;
+  if (impl->row_bs.size() < (size_t)rows)
+    impl->row_bs.resize((size_t)rows);
+  parallel_range(impl->nthreads, rows, [&](int a, int b) {
+    for (int my = a; my < b; my++) {
+      impl->row_bs[my].clear();
+      write_row(impl->row_bs[my], my);
+    }
+  });
+  for (int my = 0; my < rows; my++)
+    impl->bs.append(impl->row_bs[my]);
+}
+
+static void ensure_intra_levels(EncoderImpl *impl, int num_mb) {
+  if (impl->intra_levels.size() < (size_t)num_mb * 384) {
+    impl->intra_levels.resize((size_t)num_mb * 384);
+    impl->intra_dcd.resize((size_t)num_mb * 6);
+    impl->intra_cbp.resize((size_t)num_mb);
+  }
+}
+
+/* Integer levels of a quantized intra MB, AC clamped to the escape-3 range. */
+static void round_intra_levels(const float *src, bool dc_only, int coeffs[6][64]) {
+  for (int b = 0; b < 6; b++) {
+    for (int k = 0; k < 64; k++) {
+      int v = (int)std::lround(src[b * 64 + k]);
+      if (k > 0) {
+        if (v > 2047) v = 2047;
+        if (v < -2048) v = -2048;
+        if (dc_only)
+          v = 0;
+      }
+      coeffs[b][k] = v;
+    }
+  }
 }
 
 static void reconstruct_intra(float *blocks, int qscale,
@@ -664,7 +757,6 @@ struct McodeRange {
 };
 
 static void encode_i_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
-  BitstreamWriter &bs = impl->bs;
   const unsigned w = impl->width, h = impl->height;
   const int num_mb = (int)(impl->mb_w * impl->mb_h);
   const int num_blocks = num_mb * 6;
@@ -687,42 +779,29 @@ static void encode_i_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   });
 
   dct_all(impl, all, num_blocks);
-  parallel_range(impl->nthreads, num_blocks, [&](int a, int b) {
-    for (int i = a; i < b; i++) {
-      scale_mpeg(&all[i * 64]);
-      const int dc_scale = ((i % 6) < 4) ? mpeg4_y_dc_scale(impl->qscale)
-                                         : mpeg4_c_dc_scale(impl->qscale);
-      quantize_intra_h263(&all[i * 64], impl->qscale, dc_scale);
+  ensure_intra_levels(impl, num_mb);
+  int (*lv)[6][64] = (int (*)[6][64])impl->intra_levels.data();
+  parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
+    for (int mvi = a; mvi < b; mvi++) {
+      for (int i = 0; i < 6; i++) {
+        float *blk = &all[((size_t)mvi * 6 + i) * 64];
+        scale_mpeg(blk);
+        const int dc_scale = i < 4 ? mpeg4_y_dc_scale(impl->qscale)
+                                   : mpeg4_c_dc_scale(impl->qscale);
+        quantize_intra_h263(blk, impl->qscale, dc_scale);
+      }
+      round_intra_levels(all + (size_t)mvi * 6 * 64, impl->env_dc_only, lv[mvi]);
     }
   });
 
   reset_dc(impl);
-  for (unsigned my = 0; my < impl->mb_h; my++) {
-    for (unsigned mx = 0; mx < impl->mb_w; mx++) {
-      const int mvi = (int)(my * impl->mb_w + mx);
-      int coeffs[6][64];
-      const float *src = all + (size_t)mvi * 6 * 64;
-      for (int b = 0; b < 6; b++) {
-        for (int k = 0; k < 64; k++) {
-          int v = (int)std::lround(src[b * 64 + k]);
-          if (k > 0) {
-            if (v > 2047) v = 2047;
-            if (v < -2048) v = -2048;
-            if (impl->env_dc_only)
-              v = 0;
-          }
-          coeffs[b][k] = v;
-        }
-      }
-      predict_and_write_intra(impl, bs, coeffs, (int)mx, (int)my, false);
-      if (impl->env_debug_mb >= 0) {
-        const int mb = (int)(my * impl->mb_w + mx);
-        if (mb == impl->env_debug_mb || mb + 1 == impl->env_debug_mb)
-          std::fprintf(stderr, "[mb %d] pos=%u,%u bits=%zu bytes=%zu q=%d\n",
-                       mb, mx, my, bs.bits_written(), bs.size_bytes(), impl->qscale);
-      }
-    }
-  }
+  for (int mvi = 0; mvi < num_mb; mvi++)
+    impl->intra_cbp[mvi] = predict_intra_dc(impl, lv[mvi], mvi % (int)impl->mb_w,
+                                            mvi / (int)impl->mb_w, &impl->intra_dcd[mvi * 6]);
+  write_rows(impl, [&](BitstreamWriter &rbs, int my) {
+    for (int mvi = my * (int)impl->mb_w; mvi < (my + 1) * (int)impl->mb_w; mvi++)
+      write_intra_coded(rbs, lv[mvi], &impl->intra_dcd[mvi * 6], impl->intra_cbp[mvi], false);
+  });
 
   parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
     for (int mvi = a; mvi < b; mvi++) {
@@ -736,12 +815,14 @@ static void encode_i_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   impl->have_ref = true;
   if (impl->gpu && impl->gpu->supports_me())
     impl->gpu_ref_ready = impl->gpu->upload_reference(
-        impl->rec_y.data(), (int)impl->width, (int)impl->height, (int)impl->width);
+        impl->rec_y.data(), nullptr, nullptr, (int)impl->width, (int)impl->height,
+        (int)impl->width);
 }
 
 /* VOP header + I-VOP. The quant came from the previous scene; after a cut the trial size tells
  * the RC what the new scene costs, and a soft I-VOP would blur the whole GOP predicting from it. */
 static void encode_i_vop_rc(xvidgpu_encoder *enc, EncoderImpl *impl) {
+  ProfScope ps(kProfI);
   const BitstreamWriter::Mark m = impl->bs.mark();
   const size_t start_bits = m.bytes ? (m.bytes - 1) * 8 + m.bit_pos : 0;
   emit_vop_header(impl);
@@ -942,10 +1023,11 @@ static void me_refine_chroma(EncoderImpl *impl, const unsigned char *ry, const u
   });
 }
 
-static void encode_one_intra_mb(EncoderImpl *impl, BitstreamWriter &bs, int mx, int my,
-                                bool p_vop, unsigned char *y, unsigned char *u, unsigned char *v) {
+/* Intra MB in three steps: transform + quant (parallel), DC prediction + VLC (raster order),
+ * reconstruction (parallel). blocks holds the quantized levels between the steps. */
+static void intra_quant_mb(const EncoderImpl *impl, int mx, int my, float blocks[6 * 64],
+                           int levels[6][64]) {
   const int w = (int)impl->width;
-  float blocks[6 * 64];
   for (int i = 0; i < 4; i++) {
     load_block(&blocks[i * 64], impl->pic_y, w,
                mx * 16 + (i & 1) * 8, my * 16 + (i >> 1) * 8);
@@ -959,19 +1041,7 @@ static void encode_one_intra_mb(EncoderImpl *impl, BitstreamWriter &bs, int mx, 
                                  : mpeg4_c_dc_scale(impl->qscale);
     quantize_intra_h263(&blocks[i * 64], impl->qscale, dc_scale);
   }
-  int coeffs[6][64];
-  for (int b = 0; b < 6; b++) {
-    for (int k = 0; k < 64; k++) {
-      int v = (int)std::lround(blocks[b * 64 + k]);
-      if (k > 0) {
-        if (v > 2047) v = 2047;
-        if (v < -2048) v = -2048;
-      }
-      coeffs[b][k] = v;
-    }
-  }
-  predict_and_write_intra(impl, bs, coeffs, mx, my, p_vop);
-  reconstruct_intra(blocks, impl->qscale, y, u, v, w, (int)impl->mb_w, mx, my);
+  round_intra_levels(blocks, false, levels);
 }
 
 static void mc_mb_ref(EncoderImpl *impl,
@@ -1148,6 +1218,35 @@ static void eval_intra_cand(const EncoderImpl *impl, int mx, int my, RdCand *c) 
   }
 }
 
+/* Forward ME of the group's B-VOPs runs against the GPU reference (the past anchor) before the
+ * new anchor's recon replaces it, so the GPU computes it while the CPU codes the anchor. */
+static void start_b_forward(EncoderImpl *impl) {
+  if (impl->b_fwd_tried || impl->b_group_n == 0)
+    return;
+  impl->b_fwd_tried = true;
+  if (impl->env_cpu_me || !impl->gpu || !impl->gpu_ref_ready)
+    return;
+  const int w = (int)impl->width, h = (int)impl->height;
+  const int skip_sad = std::min(16 * impl->rc.q_for_b(), 240);
+  for (int i = 0; i < impl->b_group_n; i++) {
+    if (impl->gpu->start_b_me(i, 0, impl->b_group[i]->y.data(), w, h, w, 48, skip_sad))
+      impl->b_gpu_fwd |= 1u << i;
+  }
+}
+
+/* After the anchor's recon upload: backward ME of every B-VOP of the group. */
+static void start_b_backward(EncoderImpl *impl) {
+  if (!impl->b_gpu_fwd || !impl->gpu_ref_ready)
+    return;
+  const int w = (int)impl->width, h = (int)impl->height;
+  const int skip_sad = std::min(16 * impl->rc.q_for_b(), 240);
+  for (int i = 0; i < impl->b_group_n; i++) {
+    if (((impl->b_gpu_fwd >> i) & 1) &&
+        impl->gpu->start_b_me(i, 1, nullptr, w, h, w, 48, skip_sad))
+      impl->b_gpu_both |= 1u << i;
+  }
+}
+
 static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   BitstreamWriter &bs = impl->bs;
   const int w = (int)impl->width, h = (int)impl->height;
@@ -1159,6 +1258,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   int *mv = impl->mv_scratch.data();
   int *sad = impl->sad_scratch.data();
   std::fill(mv, mv + num_mb * 2, 0);
+  ProfScope ps(kProfPMe);
   bool gpu_me = false;
   if (impl->me_launched && impl->gpu) {
     gpu_me = impl->gpu->finish_estimate_motion(mv, sad);
@@ -1169,7 +1269,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
         w, h, w, 48, std::min(16 * impl->qscale, 240), mv, sad);
   }
   if (!gpu_me) {
-    me_cpu(impl->pic_y, impl->rec_y.data(), w, h, w, mv, sad, 48, impl->qscale);
+    me_cpu(impl->pic_y, impl->rec_y.data(), w, h, w, mv, sad, 48, impl->qscale, impl->nthreads);
     me_neighbor_rescue(impl->pic_y, impl->rec_y.data(), w, h, w, mv, sad, 48);
   }
   if (impl->env_mv0) {
@@ -1183,8 +1283,11 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     me_hpel_refine(impl->pic_y, impl->rec_y.data(), w, h, w, mv, sad, impl->qscale,
                    impl->nthreads);
   }
+  start_b_forward(impl);
+  ps.lap(kProfPChroma);
   if (!impl->env_mv0)
     me_refine_chroma(impl, impl->rec_y.data(), impl->rec_u.data(), impl->rec_v.data(), mv, sad);
+  ps.lap(kProfPRd);
 
   std::vector<int> row_mx(impl->mb_w, 0), row_my(impl->mb_w, 0);
   std::vector<int> prev_row_mx(impl->mb_w, 0), prev_row_my(impl->mb_w, 0);
@@ -1229,6 +1332,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   float *all = impl->all_scratch.data();
 
   const bool rd = impl->rd_k > 0.f && !force_skip && !impl->env_mv0;
+  bool gpu_rd = false;
   const int mean_from = rd ? 256 : intra_margin;
   if (!no_intra_p && !force_skip) {
     parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
@@ -1260,20 +1364,23 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     RdCand *cands = impl->rd_cands.data();
     int *rcoef = impl->rd_coeffs.data();
     const int gate = 16 * impl->qscale;
+    std::vector<int> gdx((size_t)num_mb * 3, 32767), gdy((size_t)num_mb * 3, 32767);
     parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
       alignas(16) unsigned char tmp[256];
       for (int mvi = a; mvi < b; mvi++) {
         const int mx = mvi % mb_w, my = mvi / mb_w;
         RdCand *c = cands + (size_t)mvi * kCand;
-        auto coef = [&](int k) { return (int (*)[64])(rcoef + ((size_t)mvi * 3 + k) * 384); };
         for (int k = 0; k < kCand; k++)
           c[k].bits = -1;
         const int dx = mv[mvi * 2], dy = mv[mvi * 2 + 1], s = sad[mvi];
-        eval_inter_cand(impl, mx, my, dx, dy, coef(0), &c[0]);
+        gdx[(size_t)mvi * 3] = dx;
+        gdy[(size_t)mvi * 3] = dy;
         if (dx || dy) {
           const int s0 = sad16(impl->pic_y, impl->rec_y.data(), w, mx * 16, my * 16, mx * 16, my * 16);
-          if (s0 < s + gate)
-            eval_inter_cand(impl, mx, my, 0, 0, coef(1), &c[1]);
+          if (s0 < s + gate) {
+            gdx[(size_t)mvi * 3 + 1] = 0;
+            gdy[(size_t)mvi * 3 + 1] = 0;
+          }
         }
         int pfx = 0, pfy = 0;
         if (my == 0) {
@@ -1286,13 +1393,55 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
         if ((pfx != dx || pfy != dy) && (pfx || pfy)) {
           copy_block_hp(tmp, 16, impl->rec_y.data(), w, w, h, mx * 16 + (pfx >> 1),
                         my * 16 + (pfy >> 1), 16, 16, pfx & 1, pfy & 1);
-          if (sad16_buf(impl->pic_y, w, mx * 16, my * 16, tmp) < s + gate)
-            eval_inter_cand(impl, mx, my, pfx, pfy, coef(2), &c[2]);
+          if (sad16_buf(impl->pic_y, w, mx * 16, my * 16, tmp) < s + gate) {
+            gdx[(size_t)mvi * 3 + 2] = pfx;
+            gdy[(size_t)mvi * 3 + 2] = pfy;
+          }
         }
         if (!no_intra_p && s > 256 && s * 4 > impl->mean_sad[mvi] * 3)
-          eval_intra_cand(impl, mx, my, &c[kIntra]);
+          c[kIntra].bits = -2; /* mark: evaluate intra after GPU scores */
       }
     });
+    std::vector<float> gd((size_t)num_mb * 3, 0.f);
+    std::vector<int> gbits((size_t)num_mb * 3, -1), gcbp((size_t)num_mb * 3, 0);
+    gpu_rd = gpu_me && impl->gpu &&
+             impl->gpu->rd_inter_cands(gdx.data(), gdy.data(), num_mb, 3, impl->qscale, gd.data(),
+                                       gbits.data(), gcbp.data());
+    if (gpu_rd) {
+      parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
+        for (int mvi = a; mvi < b; mvi++) {
+          RdCand *c = cands + (size_t)mvi * kCand;
+          for (int k = 0; k < 3; k++) {
+            if (gdx[(size_t)mvi * 3 + k] == 32767)
+              continue;
+            c[k].dx = gdx[(size_t)mvi * 3 + k];
+            c[k].dy = gdy[(size_t)mvi * 3 + k];
+            c[k].d = gd[(size_t)mvi * 3 + k];
+            c[k].bits = gbits[(size_t)mvi * 3 + k];
+            c[k].cbp = gcbp[(size_t)mvi * 3 + k];
+          }
+          if (c[kIntra].bits == -2)
+            eval_intra_cand(impl, mvi % mb_w, mvi / mb_w, &c[kIntra]);
+        }
+      });
+    } else {
+      parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
+        for (int mvi = a; mvi < b; mvi++) {
+          const int mx = mvi % mb_w, my = mvi / mb_w;
+          RdCand *c = cands + (size_t)mvi * kCand;
+          auto coef = [&](int k) { return (int (*)[64])(rcoef + ((size_t)mvi * 3 + k) * 384); };
+          for (int k = 0; k < 3; k++) {
+            if (gdx[(size_t)mvi * 3 + k] == 32767)
+              continue;
+            eval_inter_cand(impl, mx, my, gdx[(size_t)mvi * 3 + k], gdy[(size_t)mvi * 3 + k],
+                            coef(k), &c[k]);
+          }
+          if (c[kIntra].bits == -2)
+            eval_intra_cand(impl, mx, my, &c[kIntra]);
+        }
+      });
+    }
+    ps.lap(kProfPSel);
 
     const float lm = impl->rd_k * (float)(impl->qscale * impl->qscale);
     for (int my = 0; my < (int)impl->mb_h; my++) {
@@ -1339,9 +1488,11 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
         } else {
           kind[mvi] = MB_INTER;
           inter_of[mvi] = n_inter;
-          impl->inter_cbp[n_inter] = cb.cbp;
-          std::memcpy(impl->inter_coeffs.data() + (size_t)n_inter * 384,
-                      rcoef + ((size_t)mvi * 3 + best) * 384, 384 * sizeof(int));
+          if (!gpu_rd) {
+            impl->inter_cbp[n_inter] = cb.cbp;
+            std::memcpy(impl->inter_coeffs.data() + (size_t)n_inter * 384,
+                        rcoef + ((size_t)mvi * 3 + best) * 384, 384 * sizeof(int));
+          }
           n_inter++;
           row_mx[mx] = cb.dx;
           row_my[mx] = cb.dy;
@@ -1416,15 +1567,17 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     std::fill(row_my.begin(), row_my.end(), 0);
   }
 
-  if (!rd) {
+  if (!rd || gpu_rd) {
     parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
       for (int mvi = a; mvi < b; mvi++) {
         const int mx = mvi % (int)impl->mb_w;
         const int my = mvi / (int)impl->mb_w;
         if (kind[mvi] == MB_SKIP) {
-          mc_mb(impl, pred_y, pred_u, pred_v, mx, my, 0, 0);
+          if (!gpu_rd)
+            mc_mb(impl, pred_y, pred_u, pred_v, mx, my, 0, 0);
         } else if (kind[mvi] == MB_INTER) {
-          mc_mb(impl, pred_y, pred_u, pred_v, mx, my, mb_dx[mvi], mb_dy[mvi]);
+          if (!gpu_rd)
+            mc_mb(impl, pred_y, pred_u, pred_v, mx, my, mb_dx[mvi], mb_dy[mvi]);
           load_inter_residuals(impl, all + (size_t)inter_of[mvi] * 6 * 64,
                                mx, my, pred_y, pred_u, pred_v);
         }
@@ -1447,6 +1600,20 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     });
   }
 
+  if (impl->intra_blocks.size() < (size_t)num_mb * 384)
+    impl->intra_blocks.resize((size_t)num_mb * 384);
+  float *iblk = impl->intra_blocks.data();
+  ensure_intra_levels(impl, num_mb);
+  int (*lv)[6][64] = (int (*)[6][64])impl->intra_levels.data();
+  parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
+    for (int mvi = a; mvi < b; mvi++) {
+      if (kind[mvi] == MB_INTRA)
+        intra_quant_mb(impl, mvi % (int)impl->mb_w, mvi / (int)impl->mb_w,
+                       iblk + (size_t)mvi * 384, lv[mvi]);
+    }
+  });
+
+  ps.lap(kProfPVlc);
   McodeRange mv_range;
   for (int mvi = 0; mvi < num_mb; mvi++) {
     if (kind[mvi] == MB_INTER)
@@ -1458,53 +1625,58 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   const int nmb = (int)(impl->mb_w * impl->mb_h);
   impl->coloc_mv.assign((size_t)nmb * 2, 0);
   impl->coloc_skip.assign((size_t)nmb, 0);
-  for (unsigned my = 0; my < impl->mb_h; my++) {
-    for (unsigned mx = 0; mx < impl->mb_w; mx++) {
-      const int mvi = (int)(my * impl->mb_w + mx);
-      const int dx = mb_dx[mvi], dy = mb_dy[mvi];
-      const int px = mb_px[mvi], py = mb_py[mvi];
-      if (kind[mvi] == MB_SKIP) {
-        write_mb_skip(bs);
-        impl->coloc_skip[mvi] = 1;
-        store_dc_invalid(impl, (int)mx, (int)my);
-        impl->stat_skip++;
-        continue;
-      }
+  for (int mvi = 0; mvi < num_mb; mvi++) {
+    const int mx = mvi % (int)impl->mb_w, my = mvi / (int)impl->mb_w;
+    if (kind[mvi] == MB_INTRA) {
+      impl->intra_cbp[mvi] = predict_intra_dc(impl, lv[mvi], mx, my, &impl->intra_dcd[mvi * 6]);
+      impl->stat_intra++;
+      continue;
+    }
+    store_dc_invalid(impl, mx, my);
+    const int dx = mb_dx[mvi], dy = mb_dy[mvi];
+    if (kind[mvi] == MB_SKIP || (impl->inter_cbp[inter_of[mvi]] == 0 && dx == 0 && dy == 0)) {
+      impl->coloc_skip[mvi] = 1;
+      impl->stat_skip++;
+      continue;
+    }
+    impl->coloc_mv[mvi * 2] = dx;
+    impl->coloc_mv[mvi * 2 + 1] = dy;
+    impl->stat_inter++;
+    impl->stat_absmv += std::abs(dx) + std::abs(dy);
+  }
+  write_rows(impl, [&](BitstreamWriter &rbs, int my) {
+    for (int mvi = my * (int)impl->mb_w; mvi < (my + 1) * (int)impl->mb_w; mvi++) {
       if (kind[mvi] == MB_INTRA) {
-        encode_one_intra_mb(impl, bs, (int)mx, (int)my, true, pred_y, pred_u, pred_v);
-        impl->stat_intra++;
-        continue;
-      }
-      const int k = inter_of[mvi];
-      const int (*coeffs)[64] = (const int (*)[64])(impl->inter_coeffs.data() + (size_t)k * 384);
-      const int cbp = impl->inter_cbp[k];
-      const bool skip = (cbp == 0 && dx == 0 && dy == 0);
-      if (skip) {
-        write_mb_skip(bs);
-        impl->coloc_skip[mvi] = 1;
-        impl->stat_skip++;
+        write_intra_coded(rbs, lv[mvi], &impl->intra_dcd[mvi * 6], impl->intra_cbp[mvi], true);
+      } else if (impl->coloc_skip[mvi]) {
+        write_mb_skip(rbs);
       } else {
-        write_mb_inter_header(bs, cbp & 3, cbp >> 2);
-        write_motion_vector(bs, dx - px, dy - py, impl->fcode);
+        const int k = inter_of[mvi];
+        const int (*coeffs)[64] =
+            (const int (*)[64])(impl->inter_coeffs.data() + (size_t)k * 384);
+        const int cbp = impl->inter_cbp[k];
+        write_mb_inter_header(rbs, cbp & 3, cbp >> 2);
+        write_motion_vector(rbs, mb_dx[mvi] - mb_px[mvi], mb_dy[mvi] - mb_py[mvi], impl->fcode);
         for (int b = 0; b < 6; b++) {
           if ((cbp >> (5 - b)) & 1)
-            write_inter_block_coeffs(bs, coeffs[b]);
+            write_inter_block_coeffs(rbs, coeffs[b]);
         }
-        impl->coloc_mv[mvi * 2] = dx;
-        impl->coloc_mv[mvi * 2 + 1] = dy;
-        impl->stat_inter++;
-        impl->stat_absmv += std::abs(dx) + std::abs(dy);
       }
-      store_dc_invalid(impl, (int)mx, (int)my);
     }
-  }
+  });
+  ps.lap(kProfPRec);
 
   parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
     for (int mvi = a; mvi < b; mvi++) {
-      if (kind[mvi] != MB_INTER)
-        continue;
       const int mx = mvi % (int)impl->mb_w;
       const int my = mvi / (int)impl->mb_w;
+      if (kind[mvi] == MB_INTRA) {
+        reconstruct_intra(iblk + (size_t)mvi * 384, impl->qscale, pred_y, pred_u, pred_v, w,
+                          (int)impl->mb_w, mx, my);
+        continue;
+      }
+      if (kind[mvi] != MB_INTER)
+        continue;
       const int k = inter_of[mvi];
       const int cbp = impl->inter_cbp[k];
       if (cbp == 0)
@@ -1520,7 +1692,8 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   impl->have_ref = true;
   if (impl->gpu && impl->gpu->supports_me())
     impl->gpu_ref_ready = impl->gpu->upload_reference(
-        impl->rec_y.data(), (int)impl->width, (int)impl->height, (int)impl->width);
+        impl->rec_y.data(), nullptr, nullptr, (int)impl->width, (int)impl->height,
+        (int)impl->width);
   (void)enc;
 }
 
@@ -1735,12 +1908,20 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
   int *sadb = impl->sad_bwd.data();
   std::fill(mvf, mvf + num_mb * 2, 0);
   std::fill(mvb, mvb + num_mb * 2, 0);
-  me_cpu(impl->pic_y, fwd_y, w, h, w, mvf, sadf, 32, impl->qscale);
-  me_hpel_refine(impl->pic_y, fwd_y, w, h, w, mvf, sadf, impl->qscale, impl->nthreads);
+  ProfScope ps(kProfBMe);
+  const int slot = impl->b_slot;
+  const bool gpu_me = slot >= 0 && ((impl->b_gpu_fwd >> slot) & 1) &&
+                      impl->gpu->finish_b_me(slot, mvf, sadf, mvb, sadb);
+  if (!gpu_me) {
+    me_cpu(impl->pic_y, fwd_y, w, h, w, mvf, sadf, 32, impl->qscale, impl->nthreads);
+    me_hpel_refine(impl->pic_y, fwd_y, w, h, w, mvf, sadf, impl->qscale, impl->nthreads);
+    me_cpu(impl->pic_y, bwd_y, w, h, w, mvb, sadb, 32, impl->qscale, impl->nthreads);
+    me_hpel_refine(impl->pic_y, bwd_y, w, h, w, mvb, sadb, impl->qscale, impl->nthreads);
+  }
+  ps.lap(kProfBChroma);
   me_refine_chroma(impl, fwd_y, fwd_u, fwd_v, mvf, sadf);
-  me_cpu(impl->pic_y, bwd_y, w, h, w, mvb, sadb, 32, impl->qscale);
-  me_hpel_refine(impl->pic_y, bwd_y, w, h, w, mvb, sadb, impl->qscale, impl->nthreads);
   me_refine_chroma(impl, bwd_y, bwd_u, bwd_v, mvb, sadb);
+  ps.lap(kProfBCand);
 
   const unsigned tinc = enc->params.fps_den ? enc->params.fps_den : 1;
   const int trd_t = std::max(1, (int)((impl->future_ref_display - impl->last_ref_display) * (int)tinc));
@@ -1838,6 +2019,7 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
       }
     }
   });
+  ps.lap(kProfBSel);
 
   std::vector<int> ddx_of(num_mb, 0), ddy_of(num_mb, 0);
   auto bits_cost = [&](int bits) { return (lambda * bits) >> 3; };
@@ -1926,28 +2108,16 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
     }
   }
 
+  ps.lap(kProfBPred);
   /* Build prediction + residual for coded MBs. */
-  for (unsigned my = 0; my < impl->mb_h; my++) {
-    for (unsigned mx = 0; mx < impl->mb_w; mx++) {
-      const int mvi = (int)(my * impl->mb_w + mx);
+  parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
+    for (int mvi = a; mvi < b; mvi++) {
+      const unsigned mx = (unsigned)mvi % impl->mb_w, my = (unsigned)mvi / impl->mb_w;
       const int mode = impl->mb_kind[mvi];
       const int k = impl->inter_of[mvi];
-      if (mode == B_SKIP) {
-        mc_mb_ref(impl, fwd_y, fwd_u, fwd_v, pred_y, pred_u, pred_v,
-                  (int)mx, (int)my, impl->mb_dx[mvi], impl->mb_dy[mvi]);
-        mc_mb_ref(impl, bwd_y, bwd_u, bwd_v, alt_y.data(), alt_u.data(), alt_v.data(),
-                  (int)mx, (int)my, bdx2[mvi], bdy2[mvi]);
-        avg_mb(pred_y + my * 16 * w + mx * 16, w,
-               pred_y + my * 16 * w + mx * 16, w,
-               alt_y.data() + my * 16 * w + mx * 16, w, 16, 16);
-        avg_mb(pred_u + my * 8 * (w / 2) + mx * 8, w / 2,
-               pred_u + my * 8 * (w / 2) + mx * 8, w / 2,
-               alt_u.data() + my * 8 * (w / 2) + mx * 8, w / 2, 8, 8);
-        avg_mb(pred_v + my * 8 * (w / 2) + mx * 8, w / 2,
-               pred_v + my * 8 * (w / 2) + mx * 8, w / 2,
-               alt_v.data() + my * 8 * (w / 2) + mx * 8, w / 2, 8, 8);
+      /* B-VOPs are not references: a skipped MB needs no prediction. */
+      if (mode == B_SKIP)
         continue;
-      }
       if (mode == B_FWD) {
         mc_mb_ref(impl, fwd_y, fwd_u, fwd_v, pred_y, pred_u, pred_v,
                   (int)mx, (int)my, impl->mb_dx[mvi], impl->mb_dy[mvi]);
@@ -1973,8 +2143,9 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
         load_inter_residuals(impl, all + (size_t)k * 6 * 64, (int)mx, (int)my,
                              pred_y, pred_u, pred_v);
     }
-  }
+  });
 
+  ps.lap(kProfBDct);
   if (n_inter > 0)
     dct_all(impl, all, n_inter * 6);
   if (impl->inter_cbp.size() < (size_t)n_inter)
@@ -1989,6 +2160,7 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
     }
   });
 
+  ps.lap(kProfBVlc);
   McodeRange fwd_range, bwd_range;
   for (int mvi = 0; mvi < num_mb; mvi++) {
     const int mode = impl->mb_kind[mvi];
@@ -2145,13 +2317,26 @@ static void produce_group(xvidgpu_encoder *enc, EncoderImpl *impl, bool flushing
   copy_i420(impl->last_y, impl->last_u, impl->last_v,
             impl->rec_y.data(), impl->rec_u.data(), impl->rec_v.data(),
             (int)impl->width, (int)impl->height);
+  impl->b_group_n = std::min(n_b, (int)GpuBackend::kBSlots);
+  for (int i = 0; i < impl->b_group_n; i++)
+    impl->b_group[i] = &impl->pending[(size_t)i];
+  impl->b_fwd_tried = false;
+  impl->b_gpu_fwd = impl->b_gpu_both = 0;
+  /* A P anchor starts it right after its own ME (encode_p_vop). */
+  if (intra)
+    start_b_forward(impl);
   const unsigned past_disp = impl->last_ref_display;
   encode_anchor_now(enc, impl, impl->pending[(size_t)anchor], intra);
   impl->future_ref_display = impl->last_ref_display;
   impl->last_ref_display = past_disp;
+  start_b_backward(impl);
 
-  for (int i = 0; i < n_b; i++)
+  for (int i = 0; i < n_b; i++) {
+    impl->b_slot = i < impl->b_group_n ? i : -1;
     encode_b_now(enc, impl, impl->pending[(size_t)i]);
+  }
+  impl->b_slot = -1;
+  impl->b_group_n = 0;
 
   impl->last_ref_display = impl->future_ref_display;
   impl->pending.erase(impl->pending.begin(), impl->pending.begin() + n_b + 1);
@@ -2184,7 +2369,8 @@ static int motion_score(EncoderImpl *impl, const unsigned char *y, int w, int h)
   const int bw = hw / 16, bh = hh / 16;
   if (impl->prev_half.size() == half.size() && bw > 0 && bh > 0) {
     std::vector<int> mv((size_t)bw * bh * 2, 0), sad((size_t)bw * bh, 0);
-    me_cpu(half.data(), impl->prev_half.data(), bw * 16, bh * 16, hw, mv.data(), sad.data(), 16, 2);
+    me_cpu(half.data(), impl->prev_half.data(), bw * 16, bh * 16, hw, mv.data(), sad.data(), 16, 2,
+           impl->nthreads);
     long long sum = 0;
     for (int s : sad)
       sum += s;
@@ -2202,12 +2388,14 @@ static int ingest_frame(xvidgpu_encoder *enc, EncoderImpl *impl, const xvidgpu_f
   const int sy = frame->stride_y ? frame->stride_y : (int)w;
   const int su = frame->stride_u ? frame->stride_u : (int)(w / 2);
   const int sv = frame->stride_v ? frame->stride_v : (int)(w / 2);
+  ProfScope ps(kProfIngest);
   pic.y.resize((size_t)w * h);
   pic.u.resize((size_t)(w / 2) * (h / 2));
   pic.v.resize(pic.u.size());
   fill_plane(pic.y, (int)w, (int)h, frame->y, sy, 128);
   fill_plane(pic.u, (int)(w / 2), (int)(h / 2), frame->u, su, 128);
   fill_plane(pic.v, (int)(w / 2), (int)(h / 2), frame->v, sv, 128);
+  ps.lap(kProfMotion);
   pic.motion = motion_score(impl, pic.y.data(), (int)w, (int)h);
   if (impl->env_stats)
     std::fprintf(stderr, "motion f%u %d\n", pic.display, pic.motion);
@@ -2295,9 +2483,11 @@ static int encode_frame(xvidgpu_encoder *enc, const xvidgpu_frame *frame, xvidgp
       impl->mv_scratch.resize((size_t)nmb * 2);
     if (impl->sad_scratch.size() < (size_t)nmb)
       impl->sad_scratch.resize((size_t)nmb);
+    if (!impl->gpu_ref_ready)
+      impl->gpu_ref_ready = impl->gpu->upload_reference(
+          impl->rec_y.data(), nullptr, nullptr, (int)w, (int)h, (int)w);
     impl->me_launched = impl->gpu->start_estimate_motion(
-        impl->pic_y, impl->gpu_ref_ready ? nullptr : impl->rec_y.data(),
-        (int)w, (int)h, (int)w, 48, std::min(16 * impl->rc.q, 240));
+        impl->pic_y, nullptr, (int)w, (int)h, (int)w, 48, std::min(16 * impl->rc.q, 240));
   }
   if (!intra && impl->have_ref) {
     /* Smash cut / ad card. Overlaps GPU ME. Ride ~2500; 4000 fired every ride frame. */
@@ -2352,6 +2542,7 @@ xvidgpu_encoder *xvidgpu_encoder_create(const xvidgpu_params *params) {
   xvidgpu_encoder *enc = (xvidgpu_encoder *)malloc(sizeof(xvidgpu_encoder));
   if (!enc) return nullptr;
   enc->params = *params;
+  xvidgpu::mpeg4_snap_ntsc_rate(&enc->params.fps_num, &enc->params.fps_den);
   enc->vol_written = false;
   enc->frame_count = 0;
   enc->impl = new (std::nothrow) xvidgpu::EncoderImpl();
@@ -2369,9 +2560,9 @@ xvidgpu_encoder *xvidgpu_encoder_create(const xvidgpu_params *params) {
     enc->impl->max_bframes = enc->impl->keyint - 1;
   if (const char *v = std::getenv("XVIDGPU_RCWIN"))
     enc->impl->rc.long_window_sec = std::atof(v);
-  enc->impl->rc.init(params->bitrate_kbps,
-                     params->fps_num ? params->fps_num : 25,
-                     params->fps_den ? params->fps_den : 1,
+  enc->impl->rc.init(enc->params.bitrate_kbps,
+                     enc->params.fps_num ? enc->params.fps_num : 25,
+                     enc->params.fps_den ? enc->params.fps_den : 1,
                      params->width, params->height, enc->impl->keyint,
                      enc->impl->max_bframes);
   if (const char *v = std::getenv("XVIDGPU_QMIN"))
@@ -2385,7 +2576,8 @@ xvidgpu_encoder *xvidgpu_encoder_create(const xvidgpu_params *params) {
   if (const char *v = std::getenv("XVIDGPU_BANK"))
     enc->impl->rc.bank_frac = std::atof(v);
   if (const char *v = std::getenv("XVIDGPU_CUTEXP"))
-    enc->impl->rc.cut_exp = std::atof(v);  if (const char *bq = std::getenv("XVIDGPU_BQ"))
+    enc->impl->rc.cut_exp = std::atof(v);
+  if (const char *bq = std::getenv("XVIDGPU_BQ"))
     enc->impl->rc.b_mode = std::atoi(bq);
   if (const char *fq = std::getenv("XVIDGPU_FIXQ")) {
     enc->impl->rc.enabled = false;
@@ -2420,6 +2612,7 @@ xvidgpu_encoder *xvidgpu_encoder_create(const xvidgpu_params *params) {
 }
 
 void xvidgpu_encoder_destroy(xvidgpu_encoder *enc) {
+  xvidgpu::prof_report();
   if (enc) {
     if (enc->impl) delete enc->impl;
     free(enc);
@@ -2434,11 +2627,13 @@ int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame, xvidgpu_out
     out->keyframe = 0;
     return 0;
   }
+  xvidgpu::ProfScope prof(xvidgpu::kProfTotal);
   return xvidgpu::encode_frame(enc, frame, out);
 }
 
 int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out) {
   if (!enc || !out || !enc->impl) return -1;
+  xvidgpu::ProfScope prof(xvidgpu::kProfTotal);
   if (enc->impl->max_bframes > 0)
     return xvidgpu::emit_delayed(enc, enc->impl, out, true);
   out->data = nullptr;
@@ -2448,7 +2643,7 @@ int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out) {
 }
 
 const char *xvidgpu_version(void) {
-  return "0.4.0";
+  return "0.4.1";
 }
 
 const char *xvidgpu_backend_name(void) {

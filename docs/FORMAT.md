@@ -1,6 +1,6 @@
 # MPEG-4 Part 2 encoding pipeline (libxvidgpu)
 
-Факт в коде на 0.4.0. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
+Факт в коде на 0.4.1. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Сейчас в коде
 

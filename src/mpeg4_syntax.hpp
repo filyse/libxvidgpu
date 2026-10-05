@@ -16,6 +16,9 @@ struct Mpeg4VolConfig {
 
 int mpeg4_time_increment_bits(unsigned int time_increment_resolution);
 
+/** Map 23.976-family fractions (23976/1000, 2997/125, …) to 24000/1001 so AVI and VOL agree. */
+void mpeg4_snap_ntsc_rate(unsigned *num, unsigned *den);
+
 void write_vol(BitstreamWriter &bs, const Mpeg4VolConfig &vol);
 
 /** ISO user_data 0xB2: "xvidgpu <ver>" — MediaInfo Writing library. */

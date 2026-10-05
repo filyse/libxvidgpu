@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace xvidgpu {
 
@@ -148,6 +151,37 @@ int mpeg4_time_increment_bits(unsigned int tir) {
     v >>= 1;
   }
   return bits;
+}
+
+void mpeg4_snap_ntsc_rate(unsigned *num, unsigned *den) {
+  if (!num || !den || !*num || !*den)
+    return;
+  if (*den == 1001)
+    return;
+  if ((*num == 23976 && *den == 1000) || (*num == 2997 && *den == 125)) {
+    *num = 24000;
+    *den = 1001;
+    return;
+  }
+  if ((*num == 29970 && *den == 1000) || (*num == 2997 && *den == 100)) {
+    *num = 30000;
+    *den = 1001;
+    return;
+  }
+  if (*num == 47952 && *den == 1000) {
+    *num = 48000;
+    *den = 1001;
+    return;
+  }
+  const double fps = (double)*num / (double)*den;
+  for (unsigned base : {24u, 30u, 48u, 60u, 120u}) {
+    const double ntsc = base * 1000.0 / 1001.0;
+    if (std::fabs(fps - ntsc) < 0.002) {
+      *num = base * 1000;
+      *den = 1001;
+      return;
+    }
+  }
 }
 
 void write_encoder_user_data(BitstreamWriter &bs, const char *version) {
@@ -445,14 +479,49 @@ int inter_rl_bits(int run, int level, int last) {
   return 30;
 }
 
-static int block_bits(const RlLut &t, const int coeffs[64], int first, int last) {
-  int bits = 0, prev = first - 1;
-  for (int i = first; i <= last; i++) {
+static inline int ctz64(uint64_t m) {
+#if defined(_MSC_VER)
+  unsigned long i;
+  _BitScanForward64(&i, m);
+  return (int)i;
+#else
+  return __builtin_ctzll(m);
+#endif
+}
+
+static inline int msb64(uint64_t m) {
+#if defined(_MSC_VER)
+  unsigned long i;
+  _BitScanReverse64(&i, m);
+  return (int)i;
+#else
+  return 63 - __builtin_clzll(m);
+#endif
+}
+
+/* Bit i set = coefficient at zigzag position i is nonzero. Branch-free: run/level loops then
+ * visit only the set bits instead of testing all 64 positions. */
+static inline uint64_t zz_mask(const int coeffs[64]) {
+  int any = 0;
+  for (int i = 0; i < 64; i++)
+    any |= coeffs[i];
+  if (!any)
+    return 0;
+  uint64_t m = 0;
+  for (int i = 0; i < 64; i++)
+    m |= (uint64_t)(coeffs[zigzag_8x8[i]] != 0) << i;
+  return m;
+}
+
+/* m: nonzero positions from zz_mask(); prev: position before the first codable one. */
+static int block_bits(const RlLut &t, const int coeffs[64], uint64_t m, int prev) {
+  int bits = 0;
+  while (m) {
+    const int i = ctz64(m);
+    m &= m - 1;
     const int level = coeffs[zigzag_8x8[i]];
-    if (!level)
-      continue;
     const int a = level < 0 ? -level : level;
-    const int run = i - prev - 1, l = i == last ? 1 : 0;
+    const int run = i - prev - 1, l = m ? 0 : 1;
     const int n = a < kLutLevels ? t.len[l][run][a] : 0;
     bits += n ? n + 1 : 30;
     prev = i;
@@ -461,13 +530,13 @@ static int block_bits(const RlLut &t, const int coeffs[64], int first, int last)
 }
 
 int inter_block_bits(const int coeffs[64]) {
-  const int last = block_last_any(coeffs);
-  return last < 0 ? 0 : block_bits(inter_lut(), coeffs, 0, last);
+  const uint64_t m = zz_mask(coeffs);
+  return m ? block_bits(inter_lut(), coeffs, m, -1) : 0;
 }
 
 int intra_block_ac_bits(const int coeffs[64]) {
-  const int last = block_last_ac(coeffs);
-  return last == 0 ? 0 : block_bits(intra_lut(), coeffs, 1, last);
+  const uint64_t m = zz_mask(coeffs) & ~1ull;
+  return m ? block_bits(intra_lut(), coeffs, m, 0) : 0;
 }
 
 int dc_diff_bits(int diff, int is_luma) {
@@ -489,54 +558,32 @@ int p_intra_header_bits(int cbp) {
 }
 
 int block_last_ac(const int coeffs[64]) {
-  int last = 0;
-  for (int i = 1; i < 64; i++) {
-    if (coeffs[zigzag_8x8[i]])
-      last = i;
-  }
-  return last;
+  const uint64_t m = zz_mask(coeffs) & ~1ull;
+  return m ? msb64(m) : 0;
 }
 
 int block_last_any(const int coeffs[64]) {
-  int last = -1;
-  for (int i = 0; i < 64; i++) {
-    if (coeffs[zigzag_8x8[i]])
-      last = i;
+  const uint64_t m = zz_mask(coeffs);
+  return m ? msb64(m) : -1;
+}
+
+static void write_block_runs(BitstreamWriter &bs, const RlLut &t, const int coeffs[64],
+                             uint64_t m, int prev) {
+  while (m) {
+    const int i = ctz64(m);
+    m &= m - 1;
+    write_runlevel(bs, t, i - prev - 1, coeffs[zigzag_8x8[i]], m ? 0 : 1);
+    prev = i;
   }
-  return last;
 }
 
 void write_intra_block_coeffs(BitstreamWriter &bs, const int coeffs[64], int dc_diff, int is_luma) {
   write_dc(bs, dc_diff, is_luma);
-  const int last = block_last_ac(coeffs);
-  if (last == 0)
-    return;
-  const RlLut &t = intra_lut();
-  int prev = 0;
-  for (int i = 1; i <= last; i++) {
-    const int level = coeffs[zigzag_8x8[i]];
-    if (!level)
-      continue;
-    const int run = i - prev - 1;
-    write_runlevel(bs, t, run, level, i == last ? 1 : 0);
-    prev = i;
-  }
+  write_block_runs(bs, intra_lut(), coeffs, zz_mask(coeffs) & ~1ull, 0);
 }
 
 void write_inter_block_coeffs(BitstreamWriter &bs, const int coeffs[64]) {
-  const int last = block_last_any(coeffs);
-  if (last < 0)
-    return;
-  const RlLut &t = inter_lut();
-  int prev = -1;
-  for (int i = 0; i <= last; i++) {
-    const int level = coeffs[zigzag_8x8[i]];
-    if (!level)
-      continue;
-    const int run = i - prev - 1;
-    write_runlevel(bs, t, run, level, i == last ? 1 : 0);
-    prev = i;
-  }
+  write_block_runs(bs, inter_lut(), coeffs, zz_mask(coeffs), -1);
 }
 
 int mpeg4_pred_dc(int left, int top_left, int top) {

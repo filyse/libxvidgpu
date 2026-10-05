@@ -24,7 +24,7 @@ NVENC формат XviD не умеет ([ADR-0001](adr/0001-software-gpu-mpeg4-
 | `xvidgpu_flush` | Слить отложенные VOP (B-VOP: якорь, затем B в decode order) |
 | `xvidgpu_encoder_destroy` | Освободить Encoder и GPU |
 | `xvidgpu_encode_file` | Y4M / I420 / контейнер → AVI или elementary |
-| `xvidgpu_version` | `"0.4.0"` |
+| `xvidgpu_version` | `"0.4.1"` |
 | `xvidgpu_backend_name` | `"cuda"` после успешного create, иначе `"cpu"` |
 
 Инварианты:

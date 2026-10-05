@@ -13,7 +13,36 @@ namespace xvidgpu {
 /** Simple bitstream writer: put bits, byte align, buffer. */
 class BitstreamWriter {
 public:
-  void put_bits(int n, unsigned int v);
+  /* Inline: the VLC loop calls this once per code. */
+  void put_bits(int n, unsigned int v) {
+    if (n <= 0)
+      return;
+    if (buf_.empty() || bit_pos_ == 8) {
+      buf_.push_back(0);
+      bit_pos_ = 0;
+    }
+    if (n < 32)
+      v &= (1u << n) - 1;
+    const int room = 8 - (int)bit_pos_;
+    if (n < room) {
+      buf_.back() |= (unsigned char)(v << (room - n));
+      bit_pos_ += (size_t)n;
+      return;
+    }
+    n -= room;
+    buf_.back() |= (unsigned char)(v >> n);
+    while (n >= 8) {
+      n -= 8;
+      buf_.push_back((unsigned char)(v >> n));
+    }
+    /* A full last byte stays at bit_pos 8: the next write opens a new byte. */
+    if (n > 0) {
+      buf_.push_back((unsigned char)(v << (8 - n)));
+      bit_pos_ = (size_t)n;
+    } else {
+      bit_pos_ = 8;
+    }
+  }
   void put_bits1();
   void put_bits0();
   void byte_align();
@@ -40,7 +69,18 @@ public:
     if (buf_.empty()) return 0;
     return (buf_.size() - 1) * 8 + bit_pos_;
   }
-  void reset() { buf_.clear(); bit_pos_ = 0; }
+  void reset() {
+    buf_.clear();
+    buf_.reserve(1 << 20);
+    bit_pos_ = 0;
+  }
+  /** Empty, keeping the capacity. */
+  void clear() {
+    buf_.clear();
+    bit_pos_ = 0;
+  }
+  /** Append the bits of o (written with put_bits only) at the current bit position. */
+  void append(const BitstreamWriter &o);
 
   /** Position to come back to with rewind() (re-encode a VOP at another quant). */
   struct Mark {

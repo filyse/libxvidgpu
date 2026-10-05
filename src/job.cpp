@@ -1,5 +1,7 @@
 #include "xvidgpu.h"
 #include "avi_writer.hpp"
+#include "mpeg4_syntax.hpp"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +40,12 @@ void emit_log(const xvidgpu_job *job, const char *line) {
 
 bool stop_requested(const xvidgpu_job *job) {
   return job->should_stop && job->should_stop(job->user);
+}
+
+/* Matroska stores 23.976 as 2997/125 or 23976/1000. VOL and AVI must both be 24000/1001 or
+ * MediaInfo prints a second "Original frame rate" line. */
+void snap_ntsc_rate(unsigned *num, unsigned *den) {
+  xvidgpu::mpeg4_snap_ntsc_rate(num, den);
 }
 
 bool starts_with(const char *s, const char *p) {
@@ -314,19 +322,70 @@ std::string sibling_tmp_avi(const char *out) {
   return s + ".tmp.avi";
 }
 
+/* Rewrite avih microseconds/frame and the video strh dwScale/dwRate. ffmpeg's AVI muxer
+ * often reduces 24000/1001 to 23976/1000 when it remuxes MP3 into the file. */
+bool patch_avi_fps(const char *path, unsigned fps_n, unsigned fps_d) {
+  if (!path || !fps_n || !fps_d)
+    return false;
+  FILE *fp = XVID_FOPEN(path, "rb+");
+  if (!fp)
+    return false;
+  unsigned char buf[65536];
+  const size_t n = std::fread(buf, 1, sizeof(buf), fp);
+  if (n < 64) {
+    std::fclose(fp);
+    return false;
+  }
+  auto wu32 = [&](size_t o, unsigned v) {
+    buf[o] = (unsigned char)(v);
+    buf[o + 1] = (unsigned char)(v >> 8);
+    buf[o + 2] = (unsigned char)(v >> 16);
+    buf[o + 3] = (unsigned char)(v >> 24);
+  };
+  const unsigned us = (unsigned)((1000000ull * fps_d) / fps_n);
+  bool patched = false;
+  size_t end = 0;
+  for (size_t i = 0; i + 40 < n; i++) {
+    if (std::memcmp(&buf[i], "avih", 4) == 0) {
+      wu32(i + 8, us);
+      if (end < i + 12)
+        end = i + 12;
+      patched = true;
+    }
+    if (std::memcmp(&buf[i], "strh", 4) == 0 && std::memcmp(&buf[i + 8], "vids", 4) == 0) {
+      wu32(i + 8 + 20, fps_d);
+      wu32(i + 8 + 24, fps_n);
+      if (end < i + 36)
+        end = i + 36;
+      patched = true;
+      break;
+    }
+  }
+  if (patched) {
+    std::rewind(fp);
+    std::fwrite(buf, 1, end ? end : n, fp);
+  }
+  std::fclose(fp);
+  return patched;
+}
+
 /* Video is stream-copied: the bitstream stays ours. bitexact + ISFT so the container says
  * xvidgpu, not Lavf (MediaInfo "Writing application"). */
-bool mux_mp3_192(const char *video, const char *source, const char *out) {
+bool mux_mp3_192(const char *video, const char *source, const char *out,
+                 unsigned fps_n, unsigned fps_d) {
   const std::string ff = quote_cmd(find_tool("ffmpeg"));
   const std::string head = " -y -hide_banner -loglevel error -i " + quote_cmd(video) +
                            " -i " + quote_cmd(source) +
                            " -map 0:v:0 -map 1:a:0 -c:v copy";
   const std::string tail = " -fflags +bitexact -metadata ISFT=\"xvidgpu " +
                            std::string(xvidgpu_version()) + "\" -shortest " + quote_cmd(out);
-  if (run_hidden(ff + head + " -c:a libmp3lame -b:a 192k -ac 2 -ar 48000" + tail) == 0 &&
-      file_exists(out))
-    return true;
-  return run_hidden(ff + head + " -c:a copy" + tail) == 0 && file_exists(out);
+  bool ok = run_hidden(ff + head + " -c:a libmp3lame -b:a 192k -ac 2 -ar 48000" + tail) == 0 &&
+            file_exists(out);
+  if (!ok)
+    ok = run_hidden(ff + head + " -c:a copy" + tail) == 0 && file_exists(out);
+  if (ok && fps_n && fps_d)
+    patch_avi_fps(out, fps_n, fps_d);
+  return ok;
 }
 
 unsigned long long file_size_bytes(const char *path) {
@@ -444,6 +503,8 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     p.fps_den = fd ? fd : 1;
     y4m = true;
   }
+
+  snap_ntsc_rate(&p.fps_num, &p.fps_den);
 
   if (p.width < 16 || p.height < 16 || (p.width % 16) || (p.height % 16)) {
     close_in();
@@ -676,7 +737,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return XVIDGPU_STOPPED;
   }
   if (want_audio) {
-    if (mux_mp3_192(tmp_video.c_str(), job->input_path, job->output_path)) {
+    if (mux_mp3_192(tmp_video.c_str(), job->input_path, job->output_path, p.fps_num, p.fps_den)) {
       std::remove(tmp_video.c_str());
       const unsigned long long total = file_size_bytes(job->output_path);
       if (total)
