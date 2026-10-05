@@ -435,6 +435,59 @@ static inline void write_runlevel(BitstreamWriter &bs, const RlLut &t, int run, 
   write_escape3(bs, last, run, level);
 }
 
+int inter_rl_bits(int run, int level, int last) {
+  const int a = level < 0 ? -level : level;
+  if (a < kLutLevels) {
+    const int n = inter_lut().len[last][run][a];
+    if (n)
+      return n + 1;
+  }
+  return 30;
+}
+
+static int block_bits(const RlLut &t, const int coeffs[64], int first, int last) {
+  int bits = 0, prev = first - 1;
+  for (int i = first; i <= last; i++) {
+    const int level = coeffs[zigzag_8x8[i]];
+    if (!level)
+      continue;
+    const int a = level < 0 ? -level : level;
+    const int run = i - prev - 1, l = i == last ? 1 : 0;
+    const int n = a < kLutLevels ? t.len[l][run][a] : 0;
+    bits += n ? n + 1 : 30;
+    prev = i;
+  }
+  return bits;
+}
+
+int inter_block_bits(const int coeffs[64]) {
+  const int last = block_last_any(coeffs);
+  return last < 0 ? 0 : block_bits(inter_lut(), coeffs, 0, last);
+}
+
+int intra_block_ac_bits(const int coeffs[64]) {
+  const int last = block_last_ac(coeffs);
+  return last == 0 ? 0 : block_bits(intra_lut(), coeffs, 1, last);
+}
+
+int dc_diff_bits(int diff, int is_luma) {
+  unsigned v = (unsigned)std::min(std::abs(diff), 255);
+  int size = 0;
+  while (v) {
+    v >>= 1;
+    size++;
+  }
+  return (is_luma ? k_dc_lum : k_dc_chrom)[size][1] + size;
+}
+
+int p_inter_header_bits(int cbp) {
+  return 1 + k_inter_MCBPC_bits[cbp & 3] + k_cbpy_tab[((cbp >> 2) & 15) ^ 15][1];
+}
+
+int p_intra_header_bits(int cbp) {
+  return 2 + k_inter_MCBPC_bits[4 + (cbp & 3)] + k_cbpy_tab[(cbp >> 2) & 15][1];
+}
+
 int block_last_ac(const int coeffs[64]) {
   int last = 0;
   for (int i = 1; i < 64; i++) {

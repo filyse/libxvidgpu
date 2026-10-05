@@ -25,7 +25,7 @@ xvidgpu_flush(enc, &tail);
 xvidgpu_encoder_destroy(enc);
 ```
 
-Версия: `xvidgpu_version()` → `"0.3.0"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
+Версия: `xvidgpu_version()` → `"0.4.0"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
 
 ## Файл + прогресс (как NVEncC)
 
@@ -42,8 +42,11 @@ job.output_path = "clip.avi";   /* .avi = RIFF/XVID; .m4v = сырой elementar
 job.params.bitrate_kbps = 1500;
 job.log = on_log;
 job.progress = on_progress;
-xvidgpu_encode_file(&job);
+job.should_stop = my_stop;      /* необязательно: int my_stop(void *u) */
+xvidgpu_encode_file(&job);      /* 0, XVIDGPU_STOPPED (-13) или другая ошибка < 0 */
 ```
+
+`should_stop` опрашивается раз на кадр из потока кодирования. Ненулевой ответ — job останавливается, недописанный файл удаляется, возврат `XVIDGPU_STOPPED`. Склейка MP3 после видео не прерывается: стоп проверяется перед ней.
 
 Строка лога (парсит MPW так же, как NVEncC):
 
@@ -60,7 +63,7 @@ xvidgpuC -i clip.yuv -o clip.avi --output-res 720x400 --fps 25 --cbr 1500 -f 25
 
 H.264/HEVC/AV1 по-прежнему NVEncC. `xvidgpuC --codec h264` завершится с ошибкой.
 
-`encode_file` для `.avi` пишет RIFF/XVID. После видео, если вход — контейнер со звуком, ffmpeg муксит MP3 192 kbps 48 kHz в тот же AVI. `XVIDGPU_NO_AUDIO=1` — только видео.
+`encode_file` для `.avi` пишет RIFF/XVID. После видео, если вход — контейнер со звуком, ffmpeg муксит MP3 192 kbps 48 kHz в тот же AVI: видео копируется как есть (`-c:v copy`), контейнер подписан `ISFT = xvidgpu <version>` (не Lavf). `XVIDGPU_NO_AUDIO=1` — только видео.
 
 Кадровый `encode` контейнер не пишет: VOL + VOP в `out->data`.
 
@@ -72,7 +75,7 @@ H.264/HEVC/AV1 по-прежнему NVEncC. `xvidgpuC --codec h264` завер�
 | `bitrate_kbps` | Цель 1-pass ABR | q на VOP + intra-refresh в P-VOP; 0 → фиксированный q=8 |
 | `fps_num`, `fps_den` | Частота | VOL `time_increment_resolution`. В `encode_file` 0/0 = как в источнике (без `-r`). Сырой YUV без fps → 25/1 |
 | `profile`, `level` | MPEG-4 | `profile≠0` → байт VOL как есть. Иначе auto: QCIF→Simple L1, CIF→Simple L3, иначе Advanced Simple L5 (`0xF5`). `level` 1/2/3 если `profile==0` |
-| `keyint` | Период I-VOP | 0 → 25 |
+| `keyint` | Период I-VOP (scene-cut ставит I раньше) | 0 → 100 |
 | `max_bframes` | B-VOP между I/P | 0 = IPPP. 2 = IBBP. Выход в decode order; `encode` может вернуть size=0, пока копится якорь. Сливать через `xvidgpu_flush`. |
 
 Новые поля добавлять в конец структуры и документировать здесь. Ломать раскладку — только с bump версии библиотеки.

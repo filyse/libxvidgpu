@@ -14,6 +14,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -44,7 +45,8 @@ enum {
   ID_PROG,
   ID_STATUS,
   ID_LOG,
-  ID_OPEN
+  ID_OPEN,
+  ID_STOP
 };
 
 enum {
@@ -55,9 +57,12 @@ enum {
 
 struct Gui {
   HWND wnd{}, in{}, out{}, bitrate{}, gop{}, fps{}, w{}, h{}, frames{};
-  HWND encode{}, open{}, prog{}, status{}, log{};
-  HFONT font{};
+  HWND encode{}, open{}, stop{}, prog{}, status{}, log{}, engine{};
+  HFONT font{}, bold{};
   bool busy = false;
+  bool backend_shown = false;
+  bool close_after_stop = false;
+  std::atomic<bool> stop_requested{false};
 };
 
 struct ProgMsg {
@@ -128,8 +133,37 @@ static unsigned get_uint_or_zero(HWND h) {
   return (unsigned)_wtoi(buf);
 }
 
+static std::wstring encoder_dll_path() {
+  wchar_t path[MAX_PATH] = {};
+  HMODULE dll = GetModuleHandleW(L"xvidgpu.dll");
+  if (!dll || !GetModuleFileNameW(dll, path, MAX_PATH))
+    return L"?";
+  return path;
+}
+
+static void show_engine(const char *me) {
+  char line[160];
+  std::snprintf(line, sizeof(line), "Видео-кодер: libxvidgpu %s (наш MPEG-4 Part 2, не ffmpeg)%s%s",
+                xvidgpu_version(), me ? "   ME: " : "", me ? me : "");
+  SetWindowTextW(g.engine, from_utf8(line).c_str());
+}
+
+/* The VOL user data carries "xvidgpu <version>"; ffmpeg only stream-copies it into the AVI. */
+static bool output_written_by_us(const wchar_t *path) {
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE)
+    return false;
+  std::string buf(1 << 20, '\0');
+  DWORD got = 0;
+  ReadFile(f, buf.data(), (DWORD)buf.size(), &got, nullptr);
+  CloseHandle(f);
+  buf.resize(got);
+  return buf.find(std::string("xvidgpu ") + xvidgpu_version()) != std::string::npos;
+}
+
 static void set_busy(bool busy) {
   g.busy = busy;
+  EnableWindow(g.stop, busy);
   EnableWindow(g.encode, !busy);
   EnableWindow(g.in, !busy);
   EnableWindow(g.out, !busy);
@@ -217,9 +251,12 @@ static void on_log_cb(void *user, const char *line) {
   PostMessageW((HWND)user, WM_APP_LOG, 0, (LPARAM)copy);
 }
 
+static int should_stop_cb(void *) { return g.stop_requested.load() ? 1 : 0; }
+
 static DWORD WINAPI encode_thread(void *arg) {
   auto *a = static_cast<JobArgs *>(arg);
   xvidgpu_job job = {};
+  job.should_stop = should_stop_cb;
   job.input_path = a->in.c_str();
   job.output_path = a->out.c_str();
   job.params = a->p;
@@ -252,7 +289,7 @@ static void start_encode() {
   args->out = wide_to_acp(wout);
   args->p = {};
   args->p.bitrate_kbps = get_uint(g.bitrate, 1500);
-  args->p.keyint = (int)get_uint(g.gop, 25);
+  args->p.keyint = (int)get_uint(g.gop, 100);
   args->p.max_bframes = 2;
   args->p.fps_num = get_uint_or_zero(g.fps);
   args->p.fps_den = args->p.fps_num ? 1 : 0;
@@ -262,6 +299,8 @@ static void start_encode() {
 
   SendMessageW(g.prog, PBM_SETPOS, 0, 0);
   SetWindowTextW(g.status, from_utf8("Кодирование...").c_str());
+  g.stop_requested = false;
+  g.backend_shown = false;
   set_busy(true);
   EnableWindow(g.open, FALSE);
 
@@ -304,9 +343,12 @@ static void layout(HWND hwnd) {
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-  char header[128];
-  std::snprintf(header, sizeof(header), "xvidgpu %s   MPEG-4 Part 2 (XviD)", xvidgpu_version());
-  add_static(hwnd, header, 16, 12, 600, 20);
+  g.bold = CreateFontW(-MulDiv(9, g_dpi, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+  g.engine = add_static(hwnd, "", 16, 12, 584, 20);
+  SendMessageW(g.engine, WM_SETFONT, (WPARAM)g.bold, TRUE);
+  show_engine(nullptr);
 
   add_static(hwnd, "Вход", 16, 46, 52, 22);
   g.in = add_edit(hwnd, ID_IN, L"", 72, 44, 430, 24);
@@ -319,7 +361,7 @@ static void layout(HWND hwnd) {
   add_static(hwnd, "кбит/с", 16, 120, 52, 22);
   g.bitrate = add_edit(hwnd, ID_BITRATE, L"1500", 72, 118, 64, 24);
   add_static(hwnd, "GOP", 148, 120, 36, 22);
-  g.gop = add_edit(hwnd, ID_GOP, L"25", 186, 118, 48, 24);
+  g.gop = add_edit(hwnd, ID_GOP, L"100", 186, 118, 48, 24);
   add_static(hwnd, "fps", 246, 120, 28, 22);
   g.fps = add_edit(hwnd, ID_FPS, L"0", 276, 118, 40, 24);
   add_static(hwnd, "W x H", 328, 120, 44, 22);
@@ -329,12 +371,14 @@ static void layout(HWND hwnd) {
   add_static(hwnd, "кадры", 508, 120, 44, 22);
   g.frames = add_edit(hwnd, ID_FRAMES, L"0", 554, 118, 46, 24);
 
-  add_static(hwnd, "fps 0 = как в исходнике. NVDEC + CUDA ME, не NVENC. AVI: ASP L5 + MP3 192k.",
+  add_static(hwnd, "fps 0 = как в исходнике. ffmpeg только декодирует вход (NVDEC) и вклеивает MP3.",
              16, 152, 584, 18);
 
   g.encode = add_btn(hwnd, ID_ENCODE, "Кодировать в AVI", 16, 180, 176, 32);
-  g.open = add_btn(hwnd, ID_OPEN, "Открыть AVI", 200, 180, 120, 32);
+  g.stop = add_btn(hwnd, ID_STOP, "Стоп", 200, 180, 100, 32);
+  g.open = add_btn(hwnd, ID_OPEN, "Открыть AVI", 308, 180, 120, 32);
   EnableWindow(g.open, FALSE);
+  EnableWindow(g.stop, FALSE);
 
   INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_PROGRESS_CLASS};
   InitCommonControlsEx(&icc);
@@ -352,7 +396,17 @@ static void layout(HWND hwnd) {
   SendMessageW(g.log, WM_SETFONT, (WPARAM)g.font, TRUE);
   SendMessageW(g.log, EM_SETLIMITTEXT, 0, 0);
 
-  append_log(L"Итоговый файл — AVI (FourCC XVID). CUDA ME, если есть NVIDIA; иначе CPU. NVENC не используется.");
+  append_log(from_utf8("Видео кодирует libxvidgpu (xvidgpu.dll), не ffmpeg и не NVENC. "
+                       "CUDA ME, если есть NVIDIA; иначе CPU.").c_str());
+  append_log((from_utf8("Загружена библиотека: ") + encoder_dll_path()).c_str());
+}
+
+static void request_stop() {
+  if (!g.busy || g.stop_requested)
+    return;
+  g.stop_requested = true;
+  EnableWindow(g.stop, FALSE);
+  SetWindowTextW(g.status, from_utf8("Останавливаю...").c_str());
 }
 
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -390,6 +444,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case ID_ENCODE:
       start_encode();
       return 0;
+    case ID_STOP:
+      request_stop();
+      return 0;
     case ID_OPEN: {
       wchar_t path[MAX_PATH] = {};
       GetWindowTextW(g.out, path, MAX_PATH);
@@ -402,6 +459,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
   case WM_APP_PROGRESS: {
     auto *m = (ProgMsg *)lParam;
+    if (!g.backend_shown) {
+      g.backend_shown = true;
+      show_engine(std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA");
+    }
+    if (g.stop_requested) {
+      delete m;
+      return 0;
+    }
     const int pos = (int)(m->percent * 10.0 + 0.5);
     SendMessageW(g.prog, PBM_SETPOS, (WPARAM)(pos < 0 ? 0 : pos > 1000 ? 1000 : pos), 0);
     const int t = (int)(m->eta_sec + 0.5);
@@ -425,12 +490,27 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
   case WM_APP_DONE: {
     const int rc = (int)(INT_PTR)wParam;
     set_busy(false);
-    if (rc == 0) {
+    if (g.close_after_stop) {
+      DestroyWindow(hwnd);
+      return 0;
+    }
+    if (rc == XVIDGPU_STOPPED) {
+      SendMessageW(g.prog, PBM_SETPOS, 0, 0);
+      SetWindowTextW(g.status, from_utf8("Остановлено. Недописанный файл удалён.").c_str());
+      EnableWindow(g.open, FALSE);
+    } else if (rc == 0) {
       SendMessageW(g.prog, PBM_SETPOS, 1000, 0);
-      char line[160];
-      std::snprintf(line, sizeof(line), "Готово. backend=%s  Можно открыть AVI.",
-                    xvidgpu_backend_name());
+      wchar_t path[MAX_PATH] = {};
+      GetWindowTextW(g.out, path, MAX_PATH);
+      const bool ours = output_written_by_us(path);
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    ours ? "Готово. Проверено: видеопоток записан libxvidgpu %s (ME %s)."
+                         : "Готово, но в файле не найдена подпись libxvidgpu %s (ME %s)!",
+                    xvidgpu_version(),
+                    std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA");
       SetWindowTextW(g.status, from_utf8(line).c_str());
+      append_log(from_utf8(line).c_str());
       EnableWindow(g.open, TRUE);
     } else {
       char line[80];
@@ -444,8 +524,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
   case WM_CLOSE:
     if (g.busy) {
-      MessageBoxW(hwnd, from_utf8("Дождись конца кодирования.").c_str(), L"xvidgpu",
-                  MB_ICONINFORMATION);
+      if (g.close_after_stop)
+        return 0;
+      if (MessageBoxW(hwnd, from_utf8("Идёт кодирование. Остановить и закрыть?").c_str(),
+                      L"xvidgpu", MB_ICONQUESTION | MB_YESNO) != IDYES)
+        return 0;
+      g.close_after_stop = true;
+      request_stop();
       return 0;
     }
     DestroyWindow(hwnd);
@@ -454,6 +539,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
   case WM_DESTROY:
     if (g.font)
       DeleteObject(g.font);
+    if (g.bold)
+      DeleteObject(g.bold);
     PostQuitMessage(0);
     return 0;
   }

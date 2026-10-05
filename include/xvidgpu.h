@@ -30,7 +30,7 @@ typedef struct xvidgpu_params {
   unsigned int fps_den;
   int profile;   /* MPEG-4 profile, 0 = default */
   int level;     /* MPEG-4 level, 0 = default */
-  int keyint;    /* GOP length; 0 = 25 */
+  int keyint;    /* GOP length; 0 = 100 */
   int max_bframes; /* 0 = IPPP (default). 2 = IBBP. ASP B-VOP, decode-order output. */
 } xvidgpu_params;
 
@@ -72,7 +72,7 @@ XVIDGPU_API int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame,
  */
 XVIDGPU_API int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out);
 
-/** Library version string, e.g. "0.3.0". */
+/** Library version string, e.g. "0.4.0". */
 XVIDGPU_API const char *xvidgpu_version(void);
 
 /** "cuda" if this build linked a working CUDA backend, else "cpu". */
@@ -107,9 +107,14 @@ typedef struct xvidgpu_job {
   xvidgpu_progress_fn progress;
   xvidgpu_log_fn log;
   void *user;
+  /** Optional. Polled once per frame from the encoding thread; nonzero stops the job,
+   *  removes the partial output and makes xvidgpu_encode_file return XVIDGPU_STOPPED. */
+  int (*should_stop)(void *user);
 } xvidgpu_job;
 
-/** Encode a file. Returns 0 on success, negative on error. */
+#define XVIDGPU_STOPPED (-13)
+
+/** Encode a file. Returns 0 on success, XVIDGPU_STOPPED if stopped, negative on error. */
 XVIDGPU_API int xvidgpu_encode_file(const xvidgpu_job *job);
 
 #ifdef __cplusplus

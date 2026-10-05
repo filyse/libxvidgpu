@@ -72,7 +72,7 @@ ctest --test-dir build-cuda --output-on-failure
 
 ```powershell
 cd build-cuda
-.\xvidgpuC.exe -i clip.mkv -o clip.avi --output-res 720x400 --cbr 1500 --gop-len 25
+.\xvidgpuC.exe -i clip.mkv -o clip.avi --output-res 720x400 --cbr 1500 --gop-len 100
 .\xvidgpuGUI.exe
 .\encode_demo.exe encoded.bin 25 1500
 ffmpeg -f m4v -i encoded.bin -c copy out.avi

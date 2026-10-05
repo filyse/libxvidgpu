@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -91,7 +92,7 @@ def encode_ours(clip, kbps, extra, env_extra):
     env.update(env_extra)
     env["PATH"] = str(FF) + os.pathsep + env.get("PATH", "")
     cmd = [str(BUILD / "xvidgpuC.exe"), "-i", str(src), "-o", str(out),
-           "--cbr", str(kbps), "--gop-len", "25"] + extra
+           "--cbr", str(kbps), "--gop-len", "100"] + extra
     rc, log = run(cmd, env)
     if rc != 0:
         raise RuntimeError(f"xvidgpuC failed on {clip}:\n{log}")
@@ -111,6 +112,39 @@ def encode_xvid(clip, kbps, fixq=False):
     if rc != 0:
         raise RuntimeError(f"libxvid failed on {clip}:\n{log}")
     return out, 0.0
+
+
+# StaxRip "XviD 192 - 2.10.0.srip": 2-pass, VHQ 4 + B-VHQ, trellis (xvidcore default),
+# variance masking, kboost 100, GOP up to 100. The second pass uses 4 threads.
+ENCRAW_FLAGS = ("-max_key_interval 100 -kboost 100 -ostrength 10 -oimprove 10 -odegrade 10 "
+                "-chigh 30 -clow 15 -turbo -vhqmode 4 -bvhq -nopacked -masking 2 "
+                "-imin 1 -bmin 1 -pmin 1 -par 1").split()
+
+
+def encode_encraw(clip, kbps, exe, extra=()):
+    src = BUILD / f"{clip}.y4m"
+    yuv = BUILD / f"{clip}.yuv"
+    if not yuv.exists():
+        rc, log = run([FFMPEG, "-v", "error", "-y", "-i", str(src), "-f", "rawvideo",
+                       "-pix_fmt", "yuv420p", str(yuv)])
+        if rc != 0:
+            raise RuntimeError(log)
+    with open(src, "rb") as f:
+        hdr = f.readline().decode("ascii", "replace")
+    w = re.search(r" W(\d+)", hdr).group(1)
+    h = re.search(r" H(\d+)", hdr).group(1)
+    num, den = clip_rate(src)
+    out = BUILD / f"qb_{clip}_encraw_{kbps}.avi"
+    stats = BUILD / f"qb_{clip}_encraw.stats"
+    base = [exe, "-i", str(yuv), "-type", "0", "-w", w, "-h", h, "-csp", "i420",
+            "-framerate", f"{num / den:.6f}", "-bitrate", str(kbps), *ENCRAW_FLAGS, *extra]
+    t0 = time.perf_counter()
+    for cmd in (base + ["-threads", "1", "-pass1", str(stats)],
+                base + ["-threads", "4", "-pass2", str(stats), "-avi", str(out)]):
+        rc, log = run(cmd)
+        if rc != 0:
+            raise RuntimeError(f"xvid_encraw failed on {clip}:\n{log}")
+    return out, clip_frames(src) / (time.perf_counter() - t0)
 
 
 def bd_rate(r1, q1, r2, q2, min_span):
@@ -146,15 +180,19 @@ def main():
     ap.add_argument("--env", nargs="*", default=[], help="KEY=VALUE for xvidgpuC")
     ap.add_argument("--fixq", action="store_true",
                     help="--rates are constant quantizers: compare coding tools without RC")
+    ap.add_argument("--encraw", default="",
+                    help="xvid_encraw.exe: reference is the StaxRip 2-pass profile, not ffmpeg")
+    ap.add_argument("--encraw-extra", default="", help="extra xvid_encraw args (ablation)")
     a = ap.parse_args()
 
     env_extra = dict(kv.split("=", 1) for kv in a.env)
     fixq = a.fixq
     extra = a.extra.split() if a.extra else []
+    ref_name = "encraw" if a.encraw else "xvid"
     rows = []
     if a.ref:
         rows += [r for r in json.loads(Path(a.ref).read_text())
-                 if r["coder"] == "xvid" and r["clip"] in a.clips]
+                 if r["coder"] == ref_name and r["clip"] in a.clips]
     want_xvid = not a.no_xvid and not a.ref
 
     for clip in a.clips:
@@ -169,7 +207,10 @@ def main():
             else:
                 ours = lambda: encode_ours(clip, kbps, extra, env_extra)
             coders = [("ours", ours)]
-            if want_xvid:
+            if want_xvid and a.encraw:
+                coders.append(("encraw", lambda: encode_encraw(clip, kbps, a.encraw,
+                                                               a.encraw_extra.split())))
+            elif want_xvid:
                 coders.append(("xvid", lambda: encode_xvid(clip, kbps, fixq)))
             for name, fn in coders:
                 out, fps = fn()
@@ -179,7 +220,7 @@ def main():
                     print(f"WARN {clip} {name} {kbps}: decoded {m['frames']} of {nsrc} frames")
                 rows.append({"clip": clip, "coder": name, "target": kbps, "fps": fps,
                              "kbps": real, **m})
-                print(f"{clip:9s} {name:4s} {kbps:5d} fps={fps:6.1f} kbps={real:7.1f} "
+                print(f"{clip:9s} {name:6s} {kbps:5d} fps={fps:6.1f} kbps={real:7.1f} "
                       f"PSNR-Y={m['psnr_y']:6.2f} (min {m['psnr_y_min']:5.2f}) "
                       f"SSIM={m['ssim']:.4f} VMAF={m['vmaf']:6.2f} (min {m['vmaf_min']:5.1f})",
                       flush=True)
@@ -190,7 +231,7 @@ def main():
     for clip in a.clips:
         o = sorted([r for r in rows if r["clip"] == clip and r["coder"] == "ours"],
                    key=lambda r: r["kbps"])
-        x = sorted([r for r in rows if r["clip"] == clip and r["coder"] == "xvid"],
+        x = sorted([r for r in rows if r["clip"] == clip and r["coder"] == ref_name],
                    key=lambda r: r["kbps"])
         f1500 = next((r["fps"] for r in o if r["target"] == 1500), float("nan"))
         fpss.append(f1500)

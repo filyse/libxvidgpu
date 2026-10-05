@@ -2,7 +2,7 @@
 
 Живой план. Снимок фактов — [STATUS.md](STATUS.md). Цель не меняется: Bitstream MPEG-4 Part 2, который читает ffmpeg/XviD, GPU на тяжёлых этапах, API «Frame → байты».
 
-Статус на **2026-10-05** (v0.3.0).
+Статус на **2026-10-05** (v0.4.0).
 
 ## Сейчас
 
@@ -17,7 +17,7 @@
 | CLI / GUI / portable pack | **готово** |
 | Обёртка lavc / ABI libxvid | нет |
 | B-VOP | есть при `max_bframes>0` (decode order, число B адаптивное по движению) |
-| Качество vs libxvid | VMAF на уровне (BD-rate −0.4%), PSNR +5.6% — [STATUS.md](STATUS.md) |
+| Качество vs xvid_encraw 2-pass (StaxRip «XviD 192») | один проход: BD-rate VMAF −1.4%, PSNR −4.9%; trellis, RD-режим P-VOP, GOP 100 — [STATUS.md](STATUS.md) |
 | VBV / qpel | нет |
 | Vulkan / OpenCL | нет |
 
@@ -73,7 +73,7 @@ Vulkan/OpenCL. Начинать только если нужен не-NVIDIA. Li
 Делать по явному запросу, не «заодно»:
 
 1. Поднять пол тяжёлых сцен (~320 → ~400) ценой качества на экшене — только если согласован trade-off.
-2. B-VOP **есть** (`max_bframes`, CLI `--bframes`, адаптивное число). Дальше: AC prediction в I-VOP (разрыв по PSNR), ME для B на GPU, VBV.
+2. B-VOP **есть** (`max_bframes`, CLI `--bframes`, адаптивное число). Дальше: RD-выбор режима в B-VOP, trellis для intra, 4MV, AC prediction в I-VOP, ME для B на GPU. 2-pass не делаем — один проход ради скорости.
 3. VBV / max bitrate.
 4. lavc / ABI libxvid.
 5. Больше CUDA arch в fatbin, если portable должны крыть старые GPU (сейчас 75 + 89).

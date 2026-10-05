@@ -36,6 +36,10 @@ void emit_log(const xvidgpu_job *job, const char *line) {
     job->log(job->user, line);
 }
 
+bool stop_requested(const xvidgpu_job *job) {
+  return job->should_stop && job->should_stop(job->user);
+}
+
 bool starts_with(const char *s, const char *p) {
   return s && std::strncmp(s, p, std::strlen(p)) == 0;
 }
@@ -310,12 +314,15 @@ std::string sibling_tmp_avi(const char *out) {
   return s + ".tmp.avi";
 }
 
+/* Video is stream-copied: the bitstream stays ours. bitexact + ISFT so the container says
+ * xvidgpu, not Lavf (MediaInfo "Writing application"). */
 bool mux_mp3_192(const char *video, const char *source, const char *out) {
   const std::string ff = quote_cmd(find_tool("ffmpeg"));
   const std::string head = " -y -hide_banner -loglevel error -i " + quote_cmd(video) +
                            " -i " + quote_cmd(source) +
                            " -map 0:v:0 -map 1:a:0 -c:v copy";
-  const std::string tail = " -shortest " + quote_cmd(out);
+  const std::string tail = " -fflags +bitexact -metadata ISFT=\"xvidgpu " +
+                           std::string(xvidgpu_version()) + "\" -shortest " + quote_cmd(out);
   if (run_hidden(ff + head + " -c:a libmp3lame -b:a 192k -ac 2 -ar 48000" + tail) == 0 &&
       file_exists(out))
     return true;
@@ -461,7 +468,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   if (want_audio) {
     tmp_video = sibling_tmp_avi(job->output_path);
     avi_path = tmp_video.c_str();
-    emit_log(job, "audio: after video, mux MP3 192 kbps 48 kHz (WaveFormatEx / Lavf)");
+    emit_log(job, "audio: after video, ffmpeg muxes MP3 192 kbps 48 kHz; video is stream-copied");
   }
 
   if (want_avi && !avi.open(avi_path, p.width, p.height, p.fps_num, p.fps_den)) {
@@ -495,6 +502,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
                 (double)p.fps_num / (double)p.fps_den,
                 p.bitrate_kbps, want_avi ? "AVI" : "m4v", xvidgpu_backend_name(),
                 xvidgpu_encoder_threads(enc));
+  emit_log(job, line);
+  std::snprintf(line, sizeof(line),
+                "video encoder: libxvidgpu %s (own MPEG-4 Part 2 encoder, ME on %s). "
+                "ffmpeg only decodes the input and muxes audio.",
+                xvidgpu_version(), std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA");
   emit_log(job, line);
 
   unsigned total = job->frames;
@@ -538,9 +550,14 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     pre_on = false;
   };
 
+  bool stopped = false;
   for (;;) {
     if (total && encoded >= total)
       break;
+    if (stop_requested(job)) {
+      stopped = true;
+      break;
+    }
     if (!(total && encoded + 1 >= total))
       start_pre();
 
@@ -617,6 +634,21 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   }
   join_pre();
 
+  if (stopped) {
+    xvidgpu_encoder_destroy(enc);
+    close_in();
+    if (out) std::fclose(out);
+    if (want_avi)
+      avi.close();
+    std::remove(avi_path);
+    if (avi_path != job->output_path)
+      std::remove(job->output_path);
+    std::snprintf(line, sizeof(line), "stopped by user after %u frames, partial output removed",
+                  encoded);
+    emit_log(job, line);
+    return XVIDGPU_STOPPED;
+  }
+
   for (;;) {
     xvidgpu_output tail = {};
     if (xvidgpu_flush(enc, &tail) != 0)
@@ -638,6 +670,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   if (encoded == 0)
     return -10;
 
+  if (want_audio && stop_requested(job)) {
+    std::remove(tmp_video.c_str());
+    emit_log(job, "stopped by user before audio mux, partial output removed");
+    return XVIDGPU_STOPPED;
+  }
   if (want_audio) {
     if (mux_mp3_192(tmp_video.c_str(), job->input_path, job->output_path)) {
       std::remove(tmp_video.c_str());

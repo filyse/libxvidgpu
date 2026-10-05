@@ -23,6 +23,8 @@ static void on_log(void *, const char *line) {
     std::snprintf(g_last_log, sizeof(g_last_log), "%s", line);
 }
 
+static int stop_after_two(void *) { return g_progress_calls >= 2; }
+
 static int run_cmd(const std::string &cmd, std::string *out) {
   FILE *p = popen(cmd.c_str(), "r");
   if (!p) return -1;
@@ -95,5 +97,24 @@ int main() {
   }
   std::printf("OK: job API %u frames, backend=%s, progress=%d\n",
               nframes, xvidgpu_backend_name(), g_progress_calls);
+
+  g_progress_calls = 0;
+  job.output_path = "job_stop.avi";
+  job.should_stop = stop_after_two;
+  const int src = xvidgpu_encode_file(&job);
+  if (src != XVIDGPU_STOPPED) {
+    std::fprintf(stderr, "FAIL: stop rc=%d (want %d)\n", src, XVIDGPU_STOPPED);
+    return 1;
+  }
+  if (g_progress_calls != 2) {
+    std::fprintf(stderr, "FAIL: stop after %d frames (want 2)\n", g_progress_calls);
+    return 1;
+  }
+  if (FILE *left = std::fopen("job_stop.avi", "rb")) {
+    std::fclose(left);
+    std::fprintf(stderr, "FAIL: stopped job left job_stop.avi\n");
+    return 1;
+  }
+  std::printf("OK: should_stop ends the job after 2 frames, partial output removed\n");
   return 0;
 }

@@ -42,6 +42,18 @@ public:
   }
   void reset() { buf_.clear(); bit_pos_ = 0; }
 
+  /** Position to come back to with rewind() (re-encode a VOP at another quant). */
+  struct Mark {
+    size_t bytes, bit_pos;
+    unsigned char last;
+  };
+  Mark mark() const { return {buf_.size(), bit_pos_, buf_.empty() ? (unsigned char)0 : buf_.back()}; }
+  void rewind(const Mark &m) {
+    buf_.resize(m.bytes);
+    if (!buf_.empty()) buf_.back() = m.last;
+    bit_pos_ = m.bit_pos;
+  }
+
 private:
   std::vector<unsigned char> buf_;
   size_t bit_pos_ = 0;  /* next bit index in current byte */

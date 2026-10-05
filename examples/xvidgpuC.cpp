@@ -30,7 +30,7 @@ static void usage() {
     "  --fps <n> or <n>/<d>      default: same as source (Y4M / container)\n"
     "  --cbr <kbps>              target bitrate (1-pass ABR)\n"
     "  --vbr <kbps>              same as --cbr for this encoder\n"
-    "  --gop-len <n>             I-VOP period (default 25)\n"
+    "  --gop-len <n>             I-VOP period (default 100)\n"
     "  --bframes <n>             B-VOP between refs (default 2, 0 = IPPP)\n"
     "  --codec mpeg4|xvid        only MPEG-4 Part 2\n"
     "  -f, --frames <n>          frame count (raw input)\n"
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
   p.fps_num = 0;
   p.fps_den = 0;
   p.bitrate_kbps = 1500;
-  p.keyint = 25;
+  p.keyint = 100;
   p.max_bframes = 2;
   unsigned frames = 0;
 

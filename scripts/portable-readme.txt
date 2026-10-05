@@ -1,4 +1,4 @@
-xvidgpu 0.3.0 — portable (Windows x64)
+xvidgpu 0.4.0 — portable (Windows x64)
 
 Что внутри
   xvidgpuGUI.exe   окно: вход, AVI, прогресс
@@ -9,7 +9,7 @@ xvidgpu 0.3.0 — portable (Windows x64)
 Запуск
   Скопируй всю папку целиком. Не отделяй exe от dll.
   xvidgpuGUI.exe
-  xvidgpuC.exe -i episode.mkv -o episode.avi --output-res 720x400 --cbr 1500 --gop-len 25
+  xvidgpuC.exe -i episode.mkv -o episode.avi --output-res 720x400 --cbr 1500 --gop-len 100
   B-VOP по умолчанию 2 (--bframes 0 = только I/P).
 
 Требования

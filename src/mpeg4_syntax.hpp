@@ -54,6 +54,17 @@ void write_intra_block_coeffs(BitstreamWriter &bs, const int coeffs[64], int dc_
 /** Inter: 64 TCOEFF with inter VLC, including DC. */
 void write_inter_block_coeffs(BitstreamWriter &bs, const int coeffs[64]);
 
+/** Bits of one inter TCOEF (run, level, last) including sign and escapes. */
+int inter_rl_bits(int run, int level, int last);
+
+/** Bit counts of what write_* would emit, for rate-distortion decisions.
+ *  cbp: bit 5..2 = luma blocks 0..3, bit 1..0 = U, V. */
+int inter_block_bits(const int coeffs[64]);
+int intra_block_ac_bits(const int coeffs[64]);
+int dc_diff_bits(int diff, int is_luma);
+int p_inter_header_bits(int cbp);
+int p_intra_header_bits(int cbp);
+
 int block_last_ac(const int coeffs[64]);
 int block_last_any(const int coeffs[64]);
 

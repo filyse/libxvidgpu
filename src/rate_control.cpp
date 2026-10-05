@@ -6,13 +6,15 @@ namespace xvidgpu {
 
 void RateControl::init(unsigned bitrate_kbps, unsigned fps_num, unsigned fps_den,
                        unsigned width, unsigned height, int keyint_in, int bframes_in) {
-  keyint = keyint_in > 0 ? keyint_in : 25;
+  keyint = keyint_in > 0 ? keyint_in : 100;
   bframes = std::max(0, bframes_in);
   frames = 0;
   total_bits = 0;
-  min_q = 2;
+  min_q = 1;
   max_q = 31;
   cplx[kI] = cplx[kP] = cplx[kB] = 0;
+  cplx_sum = 0;
+  cplx_n = 0;
   frac_i = 1.0 / keyint;
   frac_b = (double)bframes / (bframes + 1);
   enabled = bitrate_kbps > 0;
@@ -29,7 +31,8 @@ void RateControl::init(unsigned bitrate_kbps, unsigned fps_num, unsigned fps_den
   if (bits_per_frame < 1) bits_per_frame = 1;
 
   const double fps = (double)fps_num / (double)fps_den;
-  window = std::max(2 * keyint, (int)std::lround(fps * 8.0));
+  window = std::max(2 * keyint, (int)std::lround(fps * window_sec));
+  long_window = std::max(window, (int)std::lround(fps * long_window_sec));
   const double pixels = (double)width * (double)height * fps;
   const double bpp = pixels > 0.0 ? ((double)bitrate_kbps * 1000.0 / pixels) : 0.2;
   const double safe_bpp = bpp > 1e-6 ? bpp : 0.2;
@@ -42,7 +45,7 @@ void RateControl::init(unsigned bitrate_kbps, unsigned fps_num, unsigned fps_den
 int RateControl::q_for_intra() const {
   if (!enabled)
     return q;
-  return std::clamp(q, 4, 12);
+  return std::clamp(q, i_min_q, 12);
 }
 
 static double b_quant(double qp, int mode) {
@@ -54,19 +57,71 @@ static double b_quant(double qp, int mode) {
   }
 }
 
+double RateControl::b_of(double qp) const {
+  return std::min(31.0, b_quant(qp, b_mode));
+}
+
 int RateControl::q_for_b() const {
-  const int b = (int)std::lround(b_quant(q, b_mode));
+  const int b = (int)std::lround(b_of(q));
   return std::clamp(b, 2, 31);
 }
 
 /* Average bits per frame at P quant qp for the recent I/P/B mix. The mix is measured, not
  * assumed: adaptive B-VOPs turn hard motion into runs of P, scene cuts add I. */
-double RateControl::predict_frame_bits(double qp) const {
+double RateControl::predict_frame_bits(const double cx[3], double qp) const {
   const double fi = std::max(frac_i, 1.0 / keyint);
-  const double qi = std::clamp(qp, 4.0, 12.0);
-  const double qb = std::min(31.0, b_quant(qp, b_mode));
-  return fi * cplx[kI] / qi +
-         (1.0 - fi) * ((1.0 - frac_b) * cplx[kP] / qp + frac_b * cplx[kB] / qb);
+  const double qi = std::clamp(qp, (double)i_min_q, 12.0);
+  const double qb = b_of(qp);
+  return fi * cx[kI] / qi + (1.0 - fi) * ((1.0 - frac_b) * cx[kP] / qp + frac_b * cx[kB] / qb);
+}
+
+/* Bits for an average frame now. The deficit is spread over a window that grows with the
+ * encode up to long_window: short clips still land on the target, long ones let a hard scene
+ * borrow from easy ones. Banked savings are capped so an easy intro does not turn into a long
+ * q=1 overshoot later. Complexity compression (x264 qcomp): frame bits follow (complexity /
+ * mean complexity of the encode)^qcomp, closer to constant quality than constant rate. */
+double RateControl::target_bits(double cp, double mean_cp) const {
+  const double bpf = (double)bits_per_frame;
+  const double win = std::clamp((double)frames, (double)window, (double)long_window);
+  double deficit = (double)total_bits - bpf * frames;
+  deficit = std::max(deficit, -bank_frac * bpf * win);
+  const double share = qcomp > 0.0 && cp > 0.0 && mean_cp > 0.0 ? std::pow(cp / mean_cp, qcomp) : 1.0;
+  return std::clamp((bpf - deficit / win) * share, 0.3 * bpf, 3.0 * bpf);
+}
+
+double RateControl::solve_q(const double cx[3], double target) const {
+  double lo = min_q, hi = max_q;
+  if (predict_frame_bits(cx, lo) <= target)
+    return lo;
+  if (predict_frame_bits(cx, hi) >= target)
+    return hi;
+  for (int i = 0; i < 24; i++) {
+    const double mid = 0.5 * (lo + hi);
+    (predict_frame_bits(cx, mid) > target ? lo : hi) = mid;
+  }
+  return 0.5 * (lo + hi);
+}
+
+/* A new scene changes P/B cost about as much as it changed intra cost. */
+static double scene_ratio(double c, double cplx_i) {
+  if (cplx_i <= 0.0)
+    return 1.0;
+  const double r = std::clamp(c / cplx_i, 0.25, 4.0);
+  return (r < 0.67 || r > 1.5) ? r : 1.0;
+}
+
+int RateControl::q_for_intra_probe(unsigned probe_bits, int probe_q) const {
+  if (!enabled || cplx[kI] <= 0.0)
+    return probe_q;
+  const double c = (double)probe_bits * (double)std::max(1, probe_q);
+  const double r = scene_ratio(c, cplx[kI]);
+  if (r == 1.0)
+    return probe_q;
+  const double rp = std::pow(r, cut_exp);
+  const double cx[3] = {c, cplx[kP] * rp, cplx[kB] * rp};
+  const double mean = cplx_n ? (prior_cplx * window + cplx_sum) / (window + cplx_n) : 0.0;
+  const double qs = solve_q(cx, target_bits(cx[kP], mean));
+  return std::clamp((int)std::lround(qs), i_min_q, 12);
 }
 
 void RateControl::update(unsigned vop_bits, int type, int q_used) {
@@ -75,6 +130,13 @@ void RateControl::update(unsigned vop_bits, int type, int q_used) {
   frames++;
 
   const double c = (double)vop_bits * (double)std::max(1, q_used);
+  if (type == kI) {
+    /* Without this the first P-VOPs after a cut are coded with the previous scene's quant. */
+    const double r = scene_ratio(c, cplx[kI]);
+    const double rp = std::pow(r, cut_exp);
+    cplx[kP] *= rp;
+    cplx[kB] *= rp;
+  }
   const double alpha = type == kI ? 0.5 : 0.3;
   cplx[type] = cplx[type] > 0 ? (1.0 - alpha) * cplx[type] + alpha * c : c;
   /* Until a type has been seen, guess it from intra: P ~1/3, B ~1/7 of I at equal q. */
@@ -86,26 +148,15 @@ void RateControl::update(unsigned vop_bits, int type, int q_used) {
   if (type != kI)
     frac_b += beta * ((type == kB ? 1.0 : 0.0) - frac_b);
 
-  const double bpf = (double)bits_per_frame;
-  /* Spread the deficit over `window` frames. Banked savings are capped so an easy intro
-   * does not turn into a long q=2 overshoot later. */
-  double deficit = (double)total_bits - bpf * frames;
-  deficit = std::max(deficit, -bpf * window);
-  const double target = std::clamp(bpf - deficit / window, 0.3 * bpf, 2.5 * bpf);
-
-  double lo = min_q, hi = max_q, sol;
-  if (predict_frame_bits(lo) <= target) {
-    sol = lo;
-  } else if (predict_frame_bits(hi) >= target) {
-    sol = hi;
-  } else {
-    for (int i = 0; i < 24; i++) {
-      const double mid = 0.5 * (lo + hi);
-      (predict_frame_bits(mid) > target ? lo : hi) = mid;
-    }
-    sol = 0.5 * (lo + hi);
-  }
-  const double step = frames <= keyint ? 2.0 : 1.0;
+  /* The mean complexity starts from a prior worth `window` frames: the initial q spending the
+   * whole budget. */
+  if (cplx_n == 0)
+    prior_cplx = (double)bits_per_frame * qf;
+  cplx_sum += cplx[kP];
+  cplx_n++;
+  const double mean = (prior_cplx * window + cplx_sum) / (window + cplx_n);
+  const double sol = solve_q(cplx, target_bits(cplx[kP], mean));
+  const double step = std::max(1.0, qf * step_frac);
   qf = std::clamp(sol, qf - step, qf + step);
   q = std::clamp((int)std::lround(qf), min_q, max_q);
 }

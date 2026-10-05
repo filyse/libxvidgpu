@@ -1,4 +1,6 @@
 #include "quant.hpp"
+#include "mpeg4_syntax.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace xvidgpu {
@@ -47,6 +49,86 @@ void quantize_inter_h263(float *block, int qscale, float deadzone) {
     const float lvl = a > 0.f ? std::floor(a * inv) : 0.f;
     block[i] = c >= 0.f ? lvl : -lvl;
   }
+}
+
+void quantize_inter_trellis(float *block, int qscale, float lambda) {
+  qscale = clamp_qscale(qscale);
+  const int qmul = qscale * 2, qadd = (qscale - 1) | 1;
+  constexpr int kPrev = 8; /* runs past 8 skipped nonzeros cost more than they save */
+  float c[64], zp[65];
+  bool neg[64];
+  int cand[64][2], ncand[64];
+  float dist[64][2];
+  int last_pos = -1;
+  zp[0] = 0.f;
+  for (int i = 0; i < 64; i++) {
+    const float v = block[zigzag_8x8[i]];
+    const float a = std::fabs(v);
+    neg[i] = v < 0.f;
+    c[i] = a;
+    zp[i + 1] = zp[i] + a * a;
+    int lv = (int)(a / (float)qmul);
+    const float up = a - (float)((lv + 1) * qmul + qadd);
+    const float dn = lv ? a - (float)(lv * qmul + qadd) : a;
+    if (up * up < dn * dn) lv++;
+    lv = std::min(lv, 2047);
+    ncand[i] = 0;
+    for (int l = lv; l >= std::max(1, lv - 1); l--) {
+      const float e = a - (float)(l * qmul + qadd);
+      cand[i][ncand[i]] = l;
+      dist[i][ncand[i]] = e * e;
+      ncand[i]++;
+    }
+    if (ncand[i]) last_pos = i;
+  }
+  for (int i = 0; i < 64; i++)
+    block[i] = 0.f;
+  if (last_pos < 0)
+    return;
+
+  /* node k = nonzero at position pos[k] that is not the last coefficient. */
+  int pos[64], n = 0;
+  float score[64];
+  int from[64], lev[64];
+  auto zeros = [&](int a, int b) { return a > b ? 0.f : zp[b + 1] - zp[a]; };
+  float best = zeros(0, last_pos);
+  int best_node = -2, best_prev = -1, best_lev = 0;
+  for (int i = 0; i <= last_pos; i++) {
+    if (!ncand[i])
+      continue;
+    float s_nl = 1e30f, s_l = 1e30f;
+    int f_nl = -1, l_nl = 0, f_l = -1, l_l = 0;
+    for (int k = std::max(-1, n - 1 - kPrev); k < n; k++) {
+      const int pp = k < 0 ? -1 : pos[k];
+      const float base = (k < 0 ? 0.f : score[k]) + zeros(pp + 1, i - 1);
+      const int run = i - pp - 1;
+      for (int t = 0; t < ncand[i]; t++) {
+        const float d = base + dist[i][t];
+        const float a = d + lambda * (float)inter_rl_bits(run, cand[i][t], 0);
+        const float b = d + lambda * (float)inter_rl_bits(run, cand[i][t], 1);
+        if (a < s_nl) { s_nl = a; f_nl = k; l_nl = cand[i][t]; }
+        if (b < s_l) { s_l = b; f_l = k; l_l = cand[i][t]; }
+      }
+    }
+    const float end = s_l + zeros(i + 1, last_pos);
+    if (end < best) {
+      best = end;
+      best_node = n;
+      best_prev = f_l;
+      best_lev = l_l;
+    }
+    pos[n] = i;
+    score[n] = s_nl;
+    from[n] = f_nl;
+    lev[n] = l_nl;
+    n++;
+  }
+  if (best_node == -2)
+    return;
+  auto set = [&](int p, int l) { block[zigzag_8x8[p]] = neg[p] ? (float)-l : (float)l; };
+  set(pos[best_node], best_lev);
+  for (int k = best_prev; k >= 0; k = from[k])
+    set(pos[k], lev[k]);
 }
 
 static void apply_ac_h263(float *block, int start, int qscale) {

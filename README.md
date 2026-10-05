@@ -2,16 +2,17 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-Версия **0.3.0** (снимок 2026-10-05). Лицензия [MIT](LICENSE).
+Версия **0.4.0** (снимок 2026-10-05). Лицензия [MIT](LICENSE).
 
 ## Зачем это
 
 Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME на CUDA, DCT/quant/VLC на CPU.
 
-## Что умеет 0.3.0
+## Что умеет 0.4.0
 
 - I-VOP / P-VOP / B-VOP (`--bframes` — максимум B подряд, по умолчанию 2; `0` = IPPP). Число B адаптивное: на резком движении кадр идёт как P, как в XviD.
-- Качество на уровне libxvid при той же скорости: BD-rate по VMAF −0.4% против libxvid на бенче ([docs/STATUS.md](docs/STATUS.md)).
+- Качество за один проход на уровне 2-pass `xvid_encraw` с профилем StaxRip «XviD 192» (VHQ 4, trellis): BD-rate по VMAF −1.4%, по PSNR −4.9% на бенче. Trellis quantization, RD-выбор режима MB в P-VOP, GOP 100 ([docs/STATUS.md](docs/STATUS.md)).
+- GUI показывает, что видео кодирует libxvidgpu, и проверяет подпись в готовом файле. Кнопка «Стоп» (API: `xvidgpu_job.should_stop`).
 - CUDA ME (half-pel в битстриме), NVDEC + `scale_cuda` на входе, mux MP3 192 kbps 48 kHz.
 - CLI `xvidgpuC` (лог как у NVEncC) и GUI `xvidgpuGUI`.
 - C API: кадр → байты, или файл → AVI (`xvidgpu_encode_file`).
@@ -24,7 +25,7 @@
 
 ```
 xvidgpuGUI.exe
-xvidgpuC.exe -i episode.mkv -o episode.avi --output-res 720x400 --cbr 1500 --gop-len 25
+xvidgpuC.exe -i episode.mkv -o episode.avi --output-res 720x400 --cbr 1500 --gop-len 100
 ```
 
 Windows 10/11 x64. NVIDIA-драйвер — для CUDA ME и NVDEC; без него стартует CPU-путь. Как собрать папку: [docs/PORTABLE.md](docs/PORTABLE.md).
@@ -44,7 +45,7 @@ cmake --build build-cuda
 
 | Документ | Содержание |
 |----------|------------|
-| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.3.0: скорость, качество, инварианты |
+| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.4.0: скорость, качество, инварианты |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | P0–P4 закрыты; что дальше |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Швы и поток кадра |
 | [docs/API.md](docs/API.md) | Контракт `xvidgpu.h` |

@@ -23,6 +23,8 @@
 job_in.yuv
 job_out.avi
 
+__pycache__/
+
 # Editor / OS
 Thumbs.db
 Desktop.ini

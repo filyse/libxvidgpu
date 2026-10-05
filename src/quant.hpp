@@ -15,6 +15,10 @@ void dequant_intra_h263(float *block, int qscale, int dc_scale);
 void quantize_inter_h263(float *block, int qscale, float deadzone);
 void dequant_inter_h263(float *block, int qscale);
 
+/** Inter rate-distortion quantization (trellis over zigzag order with real TCOEF VLC lengths).
+ *  block: DCT coefficients in natural order; lambda: squared error per bit. */
+void quantize_inter_trellis(float *block, int qscale, float lambda);
+
 }  // namespace xvidgpu
 
 #endif
