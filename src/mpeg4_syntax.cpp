@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <emmintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -505,16 +506,44 @@ static inline int msb64(uint64_t m) {
 }
 
 /* Bit i set = coefficient at zigzag position i is nonzero. */
+static inline uint64_t raster_nz(const short *c) {
+  const __m128i z = _mm_setzero_si128();
+  uint64_t bits = 0;
+  for (int i = 0; i < 64; i += 8) {
+    const unsigned m =
+        (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128((const __m128i *)(c + i)), z));
+    unsigned nz = 0;
+    for (int k = 0; k < 8; k++)
+      if (((m >> (k * 2)) & 3u) != 3u)
+        nz |= 1u << k;
+    bits |= (uint64_t)nz << i;
+  }
+  return bits;
+}
+
+static inline uint64_t raster_nz(const int *c) {
+  const __m128i z = _mm_setzero_si128();
+  uint64_t bits = 0;
+  for (int i = 0; i < 64; i += 4) {
+    const unsigned m =
+        (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(c + i)), z));
+    unsigned nz = 0;
+    for (int k = 0; k < 4; k++)
+      if (((m >> (k * 4)) & 15u) != 15u)
+        nz |= 1u << k;
+    bits |= (uint64_t)nz << i;
+  }
+  return bits;
+}
+
 template <typename T>
 static inline uint64_t zz_mask_of(const T *coeffs) {
-  int any = 0;
-  for (int i = 0; i < 64; i++)
-    any |= (int)coeffs[i];
-  if (!any)
+  const uint64_t nz = raster_nz(coeffs);
+  if (!nz)
     return 0;
   uint64_t m = 0;
   for (int i = 0; i < 64; i++)
-    m |= (uint64_t)(coeffs[zigzag_8x8[i]] != 0) << i;
+    m |= ((nz >> zigzag_8x8[i]) & 1ull) << i;
   return m;
 }
 

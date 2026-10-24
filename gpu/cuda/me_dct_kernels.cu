@@ -303,6 +303,41 @@ __device__ int median3_dev(int a, int b, int c) {
   return b;
 }
 
+__device__ unsigned load4(const unsigned char *p) {
+  return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+__device__ unsigned uavg2(unsigned a, unsigned b) {
+  return (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7fu);
+}
+
+__device__ int sad_bytes(const unsigned char *c, const unsigned char *r, int rstride, int n, int hx,
+                         int hy) {
+  int s = 0;
+  if (!hx && !hy) {
+    for (int i = 0; i < n; i += 4)
+      s += __vsadu4(load4(c + i), load4(r + i));
+    return s;
+  }
+  if (hx && !hy) {
+    for (int i = 0; i < n; i += 4)
+      s += __vsadu4(load4(c + i), uavg2(load4(r + i), load4(r + i + 1)));
+    return s;
+  }
+  if (!hx && hy) {
+    const unsigned char *r1 = r + rstride;
+    for (int i = 0; i < n; i += 4)
+      s += __vsadu4(load4(c + i), uavg2(load4(r + i), load4(r1 + i)));
+    return s;
+  }
+  for (int x = 0; x < n; x++) {
+    const int p = ((int)r[x] + r[x + 1] + r[x + rstride] + r[x + rstride + 1] + 2) >> 2;
+    const int d = (int)c[x] - p;
+    s += d < 0 ? -d : d;
+  }
+  return s;
+}
+
 __device__ int hp_sample(const unsigned char *__restrict__ ref, int stride, int w, int h, int x, int y,
                          int hx, int hy);
 
@@ -334,13 +369,18 @@ __global__ void chroma_refine_kernel(const unsigned char *__restrict__ cur_y,
   const int nmb = (w >> 4) * (h >> 4);
   if (mvi >= nmb)
     return;
-  const int tid = (int)threadIdx.x;
+  const int lane = (int)threadIdx.x & 31;
+  const int warp = (int)threadIdx.x >> 5;
+  const int nwarps = (int)blockDim.x >> 5;
   const int mb_w = w >> 4;
   const int mx = mvi % mb_w, my = mvi / mb_w;
   const int cw = w >> 1, ch = h >> 1;
-  __shared__ int mvx, mvy, predx, predy, best, best_y, bdx, bdy;
-  __shared__ int sy, mvc, chu, chv, flag;
-  if (tid == 0) {
+  __shared__ int mvx, mvy, predx, predy;
+  __shared__ int cost_k[10], sy_k[10], dx_k[10], dy_k[10];
+  __shared__ __align__(16) unsigned char shY[256];
+  __shared__ __align__(16) unsigned char shU[64];
+  __shared__ __align__(16) unsigned char shV[64];
+  if (threadIdx.x == 0) {
     mvx = mv_in[mvi * 2];
     mvy = mv_in[mvi * 2 + 1];
     int px = 0, py = 0;
@@ -361,68 +401,92 @@ __global__ void chroma_refine_kernel(const unsigned char *__restrict__ cur_y,
     }
     predx = px;
     predy = py;
-    best = 0x7fffffff;
-    best_y = sad_in[mvi];
-    bdx = mvx;
-    bdy = mvy;
+    for (int k = 0; k < 10; k++)
+      cost_k[k] = 0x7fffffff;
   }
   __syncthreads();
   const int bx = mx * 16, by = my * 16;
-  for (int k = 0; k < 10; k++) {
-    if (k == 9 && abs(mvx) <= 1 && abs(mvy) <= 1)
-      break;
-    const int ndx = k < 9 ? mvx + (k % 3) - 1 : 0;
-    const int ndy = k < 9 ? mvy + (k / 3) - 1 : 0;
-    const int x0 = bx + (ndx >> 1), y0 = by + (ndy >> 1);
-    const bool inside = x0 >= -1 && y0 >= -1 && x0 + 16 <= w && y0 + 16 <= h;
-    int row = 0;
-    if (inside && tid < 16)
-      row = sad_rows(cur_y + by * stride + bx, stride, ref_y, stride, w, h, x0, y0, ndx & 1,
-                     ndy & 1, 16, tid, 16);
-    row += __shfl_xor_sync(0xffffffff, row, 8);
-    row += __shfl_xor_sync(0xffffffff, row, 4);
-    row += __shfl_xor_sync(0xffffffff, row, 2);
-    row += __shfl_xor_sync(0xffffffff, row, 1);
-    if (tid == 0) {
-      sy = inside ? row : 0x7fffffff;
-      mvc = (!inside || (ndx == 0 && ndy == 0))
-                ? 0
-                : (lambda * (mvd_bits_dev(ndx - predx) + mvd_bits_dev(ndy - predy))) >> 3;
-      flag = inside && sy + mvc < best;
-    }
-    __syncthreads();
-    int crow = 0;
-    if (flag) {
-      const int uvdxy = (((ndy & 1) << 1) | (ndx & 1)) | (ndy & 2) | ((ndx & 2) >> 1);
-      const int uhx = uvdxy & 1, uhy = (uvdxy >> 1) & 1;
-      const int uvx = x0 >> 1, uvy = y0 >> 1;
-      if (tid < 8)
-        crow = sad_rows(cur_u + (my * 8) * cw + mx * 8, cw, ref_u, cw, cw, ch, uvx, uvy, uhx, uhy,
-                        8, tid, 8);
-      else if (tid < 16)
-        crow = sad_rows(cur_v + (my * 8) * cw + mx * 8, cw, ref_v, cw, cw, ch, uvx, uvy, uhx, uhy,
-                        8, tid - 8, 8);
-    }
-    crow += __shfl_xor_sync(0xffffffff, crow, 4);
-    crow += __shfl_xor_sync(0xffffffff, crow, 2);
-    crow += __shfl_xor_sync(0xffffffff, crow, 1);
-    if (tid == 0)
-      chu = crow;
-    if (tid == 8)
-      chv = crow;
-    __syncthreads();
-    if (tid == 0 && flag) {
-      const int c = sy + mvc + chu + chv;
-      if (c < best) {
-        best = c;
-        best_y = sy;
-        bdx = ndx;
-        bdy = ndy;
+  for (int i = (int)threadIdx.x; i < 256; i += (int)blockDim.x)
+    shY[i] = cur_y[(by + (i >> 4)) * stride + bx + (i & 15)];
+  for (int i = (int)threadIdx.x; i < 64; i += (int)blockDim.x) {
+    const int cy = my * 8 + (i >> 3), cx = mx * 8 + (i & 7);
+    shU[i] = cur_u[cy * cw + cx];
+    shV[i] = cur_v[cy * cw + cx];
+  }
+  __syncthreads();
+  /* Five warps score the 3x3 and the zero vector together. Chroma SAD is nonnegative, so
+   * the first strict minimum matches the old serial gate. Candidate 9 stays off when the
+   * vector is already within one pel. */
+  for (int base = 0; base < 10; base += nwarps) {
+    const int k = base + warp;
+    int sy = 0x7fffffff, cost = 0x7fffffff, ndx = 0, ndy = 0;
+    if (k < 10 && !(k == 9 && abs(mvx) <= 1 && abs(mvy) <= 1)) {
+      ndx = k < 9 ? mvx + (k % 3) - 1 : 0;
+      ndy = k < 9 ? mvy + (k / 3) - 1 : 0;
+      const int x0 = bx + (ndx >> 1), y0 = by + (ndy >> 1);
+      const int hx = ndx & 1, hy = ndy & 1;
+      const bool inside = x0 >= -1 && y0 >= -1 && x0 + 16 <= w && y0 + 16 <= h;
+      const bool fast = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
+      int row = 0;
+      if (fast && lane < 16)
+        row = sad_bytes(shY + lane * 16, ref_y + (y0 + lane) * stride + x0, stride, 16, hx, hy);
+      else if (inside && lane < 16)
+        row = sad_rows(cur_y + by * stride + bx, stride, ref_y, stride, w, h, x0, y0, hx, hy, 16,
+                       lane, 16);
+      row += __shfl_xor_sync(0xffffffff, row, 8);
+      row += __shfl_xor_sync(0xffffffff, row, 4);
+      row += __shfl_xor_sync(0xffffffff, row, 2);
+      row += __shfl_xor_sync(0xffffffff, row, 1);
+      const int mvc = (!inside || (ndx == 0 && ndy == 0))
+                          ? 0
+                          : (lambda * (mvd_bits_dev(ndx - predx) + mvd_bits_dev(ndy - predy))) >> 3;
+      int crow = 0;
+      if (inside) {
+        const int uvdxy = (((ndy & 1) << 1) | (ndx & 1)) | (ndy & 2) | ((ndx & 2) >> 1);
+        const int uhx = uvdxy & 1, uhy = (uvdxy >> 1) & 1;
+        const int uvx = x0 >> 1, uvy = y0 >> 1;
+        const bool cfast = uvx >= 0 && uvy >= 0 && uvx + 8 + uhx <= cw && uvy + 8 + uhy <= ch;
+        if (cfast) {
+          if (lane < 8)
+            crow = sad_bytes(shU + lane * 8, ref_u + (uvy + lane) * cw + uvx, cw, 8, uhx, uhy);
+          else if (lane < 16)
+            crow = sad_bytes(shV + (lane - 8) * 8, ref_v + (uvy + lane - 8) * cw + uvx, cw, 8, uhx,
+                             uhy);
+        } else if (lane < 8) {
+          crow = sad_rows(cur_u + (my * 8) * cw + mx * 8, cw, ref_u, cw, cw, ch, uvx, uvy, uhx,
+                          uhy, 8, lane, 8);
+        } else if (lane < 16) {
+          crow = sad_rows(cur_v + (my * 8) * cw + mx * 8, cw, ref_v, cw, cw, ch, uvx, uvy, uhx,
+                          uhy, 8, lane - 8, 8);
+        }
+      }
+      crow += __shfl_xor_sync(0xffffffff, crow, 4);
+      crow += __shfl_xor_sync(0xffffffff, crow, 2);
+      crow += __shfl_xor_sync(0xffffffff, crow, 1);
+      const int chv = __shfl_sync(0xffffffff, crow, 8);
+      if (lane == 0 && inside) {
+        sy = row;
+        cost = sy + mvc + crow + chv;
       }
     }
-    __syncthreads();
+    if (lane == 0 && k < 10) {
+      cost_k[k] = cost;
+      sy_k[k] = sy;
+      dx_k[k] = ndx;
+      dy_k[k] = ndy;
+    }
   }
-  if (tid == 0) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int best = 0x7fffffff, best_y = sad_in[mvi], bdx = mvx, bdy = mvy;
+    for (int k = 0; k < 10; k++) {
+      if (cost_k[k] < best) {
+        best = cost_k[k];
+        best_y = sy_k[k];
+        bdx = dx_k[k];
+        bdy = dy_k[k];
+      }
+    }
     mv_out[mvi * 2] = bdx;
     mv_out[mvi * 2 + 1] = bdy;
     sad_out[mvi] = best_y;
@@ -435,8 +499,8 @@ void launch_chroma_refine(const unsigned char *cur_y, const unsigned char *ref_y
                           int stride, const int *mv_in, const int *sad_in, int *mv_out,
                           int *sad_out, int lambda, cudaStream_t stream) {
   const int nmb = (w >> 4) * (h >> 4);
-  chroma_refine_kernel<<<nmb, 32, 0, stream>>>(cur_y, ref_y, cur_u, ref_u, cur_v, ref_v, w, h,
-                                               stride, mv_in, sad_in, mv_out, sad_out, lambda);
+  chroma_refine_kernel<<<nmb, 160, 0, stream>>>(cur_y, ref_y, cur_u, ref_u, cur_v, ref_v, w, h,
+                                                stride, mv_in, sad_in, mv_out, sad_out, lambda);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -579,6 +643,7 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
                               int q, float *__restrict__ dct, short *__restrict__ levels,
                               float *__restrict__ dist, int *__restrict__ bits,
                               int *__restrict__ cbp_out) {
+  (void)dct;
   const int mvi = (int)blockIdx.x;
   const int nmb = (w >> 4) * (h >> 4);
   if (mvi >= nmb)
@@ -593,6 +658,8 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
   __shared__ float sDist;
   __shared__ int sBits, sCbp, sSkip;
   __shared__ int sCandX[3], sCandY[3];
+  __shared__ int sLev[64];
+  __shared__ float sErr[64];
 
   const int bx = mx * 16, by = my * 16;
   for (int i = tid; i < 256; i += 32)
@@ -771,27 +838,30 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
         a[row * 8 + x] = acc;
       }
       __syncthreads();
-      float *dst = dct + ((size_t)mvi * nper + k) * 384 + blk * 64;
-      for (int i = tid; i < 64; i += 32)
-        dst[i] = a[i];
+      /* Quant and per-coeff error run in parallel. Thread 0 adds the error in coefficient
+       * order, so the distortion matches the serial sum. */
+      const int lev_base = ((int)mvi * nper + k) * 384 + blk * 64;
+      for (int i = tid; i < 64; i += 32) {
+        const float c = a[i];
+        const float mag = c < 0.f ? -c : c;
+        int l = (int)(mag / (float)qmul);
+        if (c < 0.f)
+          l = -l;
+        sLev[i] = l;
+        levels[lev_base + i] = (short)l;
+        const float rec = l == 0 ? 0.f : (float)(l > 0 ? l * qmul + qadd : l * qmul - qadd);
+        const float e = c - rec;
+        sErr[i] = e * e;
+      }
+      __syncthreads();
       if (tid == 0) {
-        int coef[64], zzlev[64];
+        int zzlev[64];
         float distb = 0.f;
-        for (int i = 0; i < 64; i++) {
-          const float c = a[i];
-          const float mag = c < 0.f ? -c : c;
-          int l = (int)(mag / (float)qmul);
-          if (c < 0.f)
-            l = -l;
-          coef[i] = l;
-          levels[((size_t)mvi * nper + k) * 384 + blk * 64 + i] = (short)l;
-          const float rec = l == 0 ? 0.f : (float)(l > 0 ? l * qmul + qadd : l * qmul - qadd);
-          const float e = c - rec;
-          distb += e * e;
-        }
+        for (int i = 0; i < 64; i++)
+          distb += sErr[i];
         int last = -1;
         for (int i = 0; i < 64; i++) {
-          zzlev[i] = coef[kZz[i]];
+          zzlev[i] = sLev[kZz[i]];
           if (zzlev[i])
             last = i;
         }

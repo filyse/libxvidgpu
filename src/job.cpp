@@ -11,6 +11,8 @@
 #include <cctype>
 #include <sys/stat.h>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 
 #ifdef _WIN32
 #define XVID_FOPEN fopen
@@ -597,30 +599,73 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return -7;
   }
 
-  std::thread pre;
-  int pre_rd = 1;
-  bool pre_on = false;
-  auto start_pre = [&]() {
-    pre_on = true;
-    pre = std::thread([&] {
-      pre_rd = read_into(yuv_next.data());
-      if (pre_rd == 0) {
+  struct Prefetch {
+    std::mutex mu;
+    std::condition_variable cv;
+    unsigned char *dst = nullptr;
+    int result = 1;
+    bool req = false;
+    bool ready = false;
+    bool quit = false;
+    bool pending = false;
+  } pf;
+  std::thread pre([&] {
+    for (;;) {
+      unsigned char *dst = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(pf.mu);
+        pf.cv.wait(lk, [&] { return pf.req || pf.quit; });
+        if (pf.quit && !pf.req)
+          return;
+        dst = pf.dst;
+        pf.req = false;
+      }
+      const int r = read_into(dst);
+      if (r == 0) {
         xvidgpu_frame hf = {};
-        hf.y = yuv_next.data();
-        hf.u = hf.y + ysz;
+        hf.y = dst;
+        hf.u = dst + ysz;
         hf.v = hf.u + uvsz;
         hf.stride_y = (int)p.width;
         hf.stride_u = (int)(p.width / 2);
         hf.stride_v = hf.stride_u;
         xvidgpu_hint_next_frame(enc, &hf);
       }
-    });
+      {
+        std::lock_guard<std::mutex> lk(pf.mu);
+        pf.result = r;
+        pf.ready = true;
+      }
+      pf.cv.notify_all();
+    }
+  });
+  int pre_rd = 1;
+  auto start_pre = [&]() {
+    std::lock_guard<std::mutex> lk(pf.mu);
+    pf.dst = yuv_next.data();
+    pf.ready = false;
+    pf.req = true;
+    pf.pending = true;
+    pf.cv.notify_all();
   };
   auto join_pre = [&]() {
-    if (!pre_on)
+    std::unique_lock<std::mutex> lk(pf.mu);
+    if (!pf.pending)
       return;
-    pre.join();
-    pre_on = false;
+    pf.cv.wait(lk, [&] { return pf.ready; });
+    pre_rd = pf.result;
+    pf.pending = false;
+    pf.ready = false;
+  };
+  auto stop_pre = [&]() {
+    join_pre();
+    {
+      std::lock_guard<std::mutex> lk(pf.mu);
+      pf.quit = true;
+    }
+    pf.cv.notify_all();
+    if (pre.joinable())
+      pre.join();
   };
 
   bool stopped = false;
@@ -643,7 +688,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     fr.stride_v = (int)(p.width / 2);
     xvidgpu_output chunk = {};
     if (xvidgpu_encode(enc, &fr, &chunk) != 0) {
-      join_pre();
+      stop_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();
       if (out) std::fclose(out);
@@ -652,13 +697,13 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     if (chunk.data && chunk.size) {
       if (want_avi) {
         if (!avi.write_sample(chunk.data, chunk.size, chunk.keyframe)) {
-          join_pre();
+          stop_pre();
           xvidgpu_encoder_destroy(enc);
           close_in();
           return -9;
         }
       } else if (std::fwrite(chunk.data, 1, chunk.size, out) != chunk.size) {
-        join_pre();
+        stop_pre();
         xvidgpu_encoder_destroy(enc);
         close_in();
         std::fclose(out);
@@ -699,13 +744,14 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     if (rd > 0)
       break;
     if (rd < 0) {
+      stop_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();
       if (out) std::fclose(out);
       return -7;
     }
   }
-  join_pre();
+  stop_pre();
 
   if (stopped) {
     xvidgpu_encoder_destroy(enc);
