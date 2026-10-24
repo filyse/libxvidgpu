@@ -1,5 +1,6 @@
 #include "gpu_backend.hpp"
 #include "me_dct_kernels.cuh"
+#include "mpeg4_syntax.hpp"
 #include <cuda_runtime.h>
 #include <memory>
 #include <cstdio>
@@ -30,6 +31,10 @@ public:
     if (prof_) {
       std::fprintf(stderr, "prof gpu me kernels   %8.3f s in %d calls\n", prof_ms_ / 1000.0,
                    prof_calls_);
+      std::fprintf(stderr, "prof gpu rd kernel    %8.3f s in %d calls\n", rd_ms_ / 1000.0,
+                   rd_calls_);
+      std::fprintf(stderr, "prof gpu chroma       %8.3f s in %d calls\n", ch_ms_ / 1000.0,
+                   ch_calls_);
       cudaEventDestroy(ev0_);
       cudaEventDestroy(ev1_);
     }
@@ -42,6 +47,22 @@ public:
           cudaEventDestroy(e);
     }
     free_dct();
+    cudaFree(d_pre_y_);
+    cudaFree(d_pre_u_);
+    cudaFree(d_pre_v_);
+    cudaFree(d_pre_mv_);
+    cudaFree(d_pre_mv_src_);
+    cudaFree(d_pre_sad_);
+    cudaFreeHost(h_pre_y_);
+    cudaFreeHost(h_pre_u_);
+    cudaFreeHost(h_pre_v_);
+    cudaFreeHost(h_pre_out_);
+    if (stream_pre_)
+      cudaStreamDestroy(stream_pre_);
+    if (recon_ev_)
+      cudaEventDestroy(recon_ev_);
+    if (gather_ev_)
+      cudaEventDestroy(gather_ev_);
     if (stream_)
       cudaStreamDestroy(stream_);
   }
@@ -57,7 +78,12 @@ public:
       cudaEventCreate(&ev0_);
       cudaEventCreate(&ev1_);
     }
-    return cudaStreamCreate(&stream_) == cudaSuccess;
+    if (cudaStreamCreate(&stream_) != cudaSuccess)
+      return false;
+    cudaStreamCreate(&stream_pre_);
+    cudaEventCreateWithFlags(&recon_ev_, cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&gather_ev_, cudaEventDisableTiming);
+    return true;
   }
 
   std::unique_ptr<GpuBuffer> alloc(size_t bytes) override {
@@ -105,6 +131,7 @@ public:
                         int w, int h, int stride) override {
     if (!upload_plane(y, w, h, stride, d_ref_, h_ref_))
       return false;
+    chroma_ready_ = false;
     if (u && v)
       chroma_ready_ = upload_chroma(u, v, w, h, d_ref_u_, d_ref_v_, h_ref_u_, h_ref_v_);
     ref_ready_ = true;
@@ -113,7 +140,8 @@ public:
 
   bool start_estimate_motion(const unsigned char *cur, const unsigned char *ref,
                              int w, int h, int stride, int range, int skip_sad,
-                             const unsigned char *cur_u, const unsigned char *cur_v) override {
+                             const unsigned char *cur_u, const unsigned char *cur_v,
+                             int chroma_lambda) override {
     if (ref && !upload_reference(ref, nullptr, nullptr, w, h, stride))
       return false;
     if (!ref_ready_ || !upload_plane(cur, w, h, stride, d_cur_, h_cur_))
@@ -131,43 +159,382 @@ public:
     me_w_ = w;
     me_h_ = h;
     me_stride_ = stride;
+    chroma_queued_ = false;
+    if (chroma_lambda >= 0 && cur_chroma_ && chroma_ready_ && d_mv_src_ && d_sad_out_) {
+      const int nmb = (w >> 4) * (h >> 4);
+      if (cudaMemcpyAsync(d_mv_src_, d_mv_, (size_t)nmb * 2 * sizeof(int),
+                          cudaMemcpyDeviceToDevice, stream_) == cudaSuccess &&
+          cudaMemcpyAsync(d_sad_out_, d_sad_, (size_t)nmb * sizeof(int),
+                          cudaMemcpyDeviceToDevice, stream_) == cudaSuccess) {
+        cuda::launch_chroma_refine(d_cur_, d_ref_, d_cur_u_, d_ref_u_, d_cur_v_, d_ref_v_, w, h,
+                                   stride, d_mv_src_, d_sad_out_, d_mv_, d_sad_, chroma_lambda,
+                                   stream_);
+        chroma_queued_ = true;
+      }
+    }
     return queue_results((w >> 4) * (h >> 4), 1);
   }
 
   bool finish_estimate_motion(int *mv_xy, int *sad_out) override {
     if (!pending_ || !mv_xy || pending_sets_ != 1)
       return false;
-    return take_results(mv_xy, sad_out, nullptr, nullptr);
+    const bool ok = take_results(mv_xy, sad_out, nullptr, nullptr);
+    if (ok && prof_ && chroma_queued_) {
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, ev0_, ev1_);
+      ch_ms_ += ms;
+      ch_calls_++;
+    }
+    chroma_queued_ = false;
+    return ok;
   }
 
-  bool rd_inter_cands(const int *dx, const int *dy, int nmb, int nper, int q, float *dist,
-                      int *bits, int *cbp) override {
-    if (!ref_ready_ || !cur_chroma_ || !chroma_ready_ || !dx || !dy || nmb <= 0 || nper <= 0 ||
-        nmb > (int)mb_count_ || !dist || !bits || !cbp)
+  bool chroma_refine(int *mv_xy, int *sad, int nmb, int w, int h, int lambda) override {
+    if (!mv_xy || !sad || nmb <= 0 || !ref_ready_ || !cur_chroma_ || !chroma_ready_ ||
+        nmb > (int)mb_count_ || !d_mv_src_)
       return false;
-    const size_t n = (size_t)nmb * (size_t)nper;
-    if (!ensure_rd(n))
+    if (cudaMemcpyAsync(d_mv_src_, d_mv_, (size_t)nmb * 2 * sizeof(int), cudaMemcpyDeviceToDevice,
+                        stream_) != cudaSuccess)
       return false;
-    if (cudaMemcpyAsync(d_rd_dx_, dx, n * sizeof(int), cudaMemcpyHostToDevice, stream_) !=
+    if (prof_)
+      cudaEventRecord(ev0_, stream_);
+    cuda::launch_chroma_refine(d_cur_, d_ref_, d_cur_u_, d_ref_u_, d_cur_v_, d_ref_v_, w, h, w,
+                               d_mv_src_, d_sad_, d_mv_, d_sad_out_, lambda, stream_);
+    if (prof_)
+      cudaEventRecord(ev1_, stream_);
+    if (cudaMemcpyAsync(h_out_, d_mv_, (size_t)nmb * 2 * sizeof(int), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
+        cudaMemcpyAsync(h_out_ + nmb * 2, d_sad_out_, (size_t)nmb * sizeof(int),
+                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+      return false;
+    std::memcpy(mv_xy, h_out_, (size_t)nmb * 2 * sizeof(int));
+    std::memcpy(sad, h_out_ + (size_t)nmb * 2, (size_t)nmb * sizeof(int));
+    if (prof_) {
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, ev0_, ev1_);
+      ch_ms_ += ms;
+      ch_calls_++;
+    }
+    return true;
+  }
+
+  bool launch_recon(const unsigned char *kind, const int *mv, const int *cbp,
+                    const short *intra_coef, const int *intra_mb, int n_intra, int nmb, int w, int h,
+                    int q) override {
+    if (!kind || !mv || !cbp || nmb <= 0 || n_intra < 0 || q < 1 || !ref_ready_ || !chroma_ready_ ||
+        !d_next_y_ || !d_kind_ || !h_kind_ || !d_lev_out_ || !d_rcoef_ || nmb > (int)mb_count_ ||
+        nmb > (int)rd_nmb_ || (n_intra > 0 && (!intra_coef || !intra_mb || !d_rintra_)))
+      return false;
+    if (cudaMemcpyAsync(d_rcoef_, d_lev_out_, (size_t)nmb * 384 * sizeof(short),
+                        cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+      return false;
+    if (n_intra > 0) {
+      std::memcpy(h_rcoef_, intra_coef, (size_t)n_intra * 384 * sizeof(short));
+      std::memcpy(h_ridx_, intra_mb, (size_t)n_intra * sizeof(int));
+      if (cudaMemcpyAsync(d_rintra_, h_rcoef_, (size_t)n_intra * 384 * sizeof(short),
+                          cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+          cudaMemcpyAsync(d_ridx_, h_ridx_, (size_t)n_intra * sizeof(int), cudaMemcpyHostToDevice,
+                          stream_) != cudaSuccess)
+        return false;
+      cuda::launch_splat_intra(d_rcoef_, d_ridx_, d_rintra_, n_intra, stream_);
+    }
+    std::memcpy(h_kind_, kind, (size_t)nmb);
+    std::memcpy(h_rmv_, mv, (size_t)nmb * 2 * sizeof(int));
+    std::memcpy(h_rcbp_, cbp, (size_t)nmb * sizeof(int));
+    if (cudaMemcpyAsync(d_kind_, h_kind_, (size_t)nmb, cudaMemcpyHostToDevice, stream_) !=
             cudaSuccess ||
-        cudaMemcpyAsync(d_rd_dy_, dy, n * sizeof(int), cudaMemcpyHostToDevice, stream_) !=
+        cudaMemcpyAsync(d_rmv_, h_rmv_, (size_t)nmb * 2 * sizeof(int), cudaMemcpyHostToDevice,
+                        stream_) != cudaSuccess ||
+        cudaMemcpyAsync(d_rcbp_, h_rcbp_, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
+                        stream_) != cudaSuccess)
+      return false;
+    cuda::launch_recon(d_ref_, d_ref_u_, d_ref_v_, d_next_y_, d_next_u_, d_next_v_, d_kind_, d_rmv_,
+                       d_rcbp_, d_rcoef_, nmb, q, w, h, stream_);
+    if (recon_ev_)
+      cudaEventRecord(recon_ev_, stream_);
+    const size_t ysz = (size_t)w * (size_t)h, csz = ysz / 4;
+    if (cudaMemcpyAsync(h_rec_y_, d_next_y_, ysz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(h_rec_u_, d_next_u_, csz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(h_rec_v_, d_next_v_, csz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+      return false;
+    recon_w_ = w;
+    recon_h_ = h;
+    recon_pending_ = true;
+    return true;
+  }
+
+  bool finish_recon(unsigned char *rec_y, unsigned char *rec_u, unsigned char *rec_v) override {
+    if (!recon_pending_ || !rec_y || !rec_u || !rec_v)
+      return false;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+      recon_pending_ = false;
+      return false;
+    }
+    const size_t ysz = (size_t)recon_w_ * (size_t)recon_h_;
+    const size_t csz = ysz / 4;
+    std::memcpy(rec_y, h_rec_y_, ysz);
+    std::memcpy(rec_u, h_rec_u_, csz);
+    std::memcpy(rec_v, h_rec_v_, csz);
+    std::swap(d_ref_, d_next_y_);
+    std::swap(d_ref_u_, d_next_u_);
+    std::swap(d_ref_v_, d_next_v_);
+    recon_pending_ = false;
+    return true;
+  }
+
+  void bind_thread() override { cudaSetDevice(0); }
+
+  bool ensure_preload(int w, int h) {
+    const size_t plane = (size_t)w * (size_t)h;
+    const size_t ch = plane / 4;
+    const size_t mb = (size_t)(w >> 4) * (size_t)(h >> 4);
+    if (stream_pre_ && pre_plane_ >= plane && pre_mb_ >= mb && d_pre_y_)
+      return true;
+    drop_preload_p_me();
+    if (d_pre_y_) {
+      cudaFree(d_pre_y_);
+      cudaFree(d_pre_u_);
+      cudaFree(d_pre_v_);
+      cudaFree(d_pre_mv_);
+      cudaFree(d_pre_sad_);
+      cudaFree(d_pre_mv_src_);
+      cudaFreeHost(h_pre_y_);
+      cudaFreeHost(h_pre_u_);
+      cudaFreeHost(h_pre_v_);
+      cudaFreeHost(h_pre_out_);
+      d_pre_y_ = d_pre_u_ = d_pre_v_ = h_pre_y_ = h_pre_u_ = h_pre_v_ = nullptr;
+      d_pre_mv_ = d_pre_sad_ = d_pre_mv_src_ = h_pre_out_ = nullptr;
+    }
+    if (!stream_pre_ && cudaStreamCreate(&stream_pre_) != cudaSuccess)
+      return false;
+    if (cudaMalloc(&d_pre_y_, plane) != cudaSuccess || cudaMalloc(&d_pre_u_, ch) != cudaSuccess ||
+        cudaMalloc(&d_pre_v_, ch) != cudaSuccess ||
+        cudaHostAlloc(&h_pre_y_, plane, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_pre_u_, ch, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_pre_v_, ch, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&d_pre_mv_, mb * 2 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_pre_mv_src_, mb * 2 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_pre_sad_, mb * sizeof(int)) != cudaSuccess ||
+        cudaHostAlloc(&h_pre_out_, mb * 3 * sizeof(int), cudaHostAllocDefault) != cudaSuccess)
+      return false;
+    pre_plane_ = plane;
+    pre_mb_ = mb;
+    return true;
+  }
+
+  bool preload_p_me(const unsigned char *y, const unsigned char *u, const unsigned char *v, int w,
+                    int h, int skip_sad, int chroma_lambda, bool use_next_ref) override {
+    if (!y || !u || !v || w < 16 || h < 16 || (w & 15) || (h & 15) || !ref_ready_)
+      return false;
+    if (use_next_ref && (!recon_pending_ || !recon_ev_ || !d_next_y_))
+      return false;
+    if (!ensure_me(w, h) || !ensure_preload(w, h))
+      return false;
+    if (pre_pending_)
+      drop_preload_p_me();
+    const size_t plane = (size_t)w * (size_t)h, ch = plane / 4;
+    const int nmb = (w >> 4) * (h >> 4);
+    std::memcpy(h_pre_y_, y, plane);
+    std::memcpy(h_pre_u_, u, ch);
+    std::memcpy(h_pre_v_, v, ch);
+    if (use_next_ref && cudaStreamWaitEvent(stream_pre_, recon_ev_, 0) != cudaSuccess)
+      return false;
+    if (cudaMemcpyAsync(d_pre_y_, h_pre_y_, plane, cudaMemcpyHostToDevice, stream_pre_) !=
+            cudaSuccess ||
+        cudaMemcpyAsync(d_pre_u_, h_pre_u_, ch, cudaMemcpyHostToDevice, stream_pre_) !=
+            cudaSuccess ||
+        cudaMemcpyAsync(d_pre_v_, h_pre_v_, ch, cudaMemcpyHostToDevice, stream_pre_) !=
             cudaSuccess)
       return false;
+    unsigned char *ref = use_next_ref ? d_next_y_ : d_ref_;
+    unsigned char *refu = use_next_ref ? d_next_u_ : d_ref_u_;
+    unsigned char *refv = use_next_ref ? d_next_v_ : d_ref_v_;
+    cuda::launch_me_16x16(d_pre_y_, ref, w, h, w, d_pre_mv_, d_pre_sad_, 48,
+                          skip_sad > 0 ? skip_sad : 0, stream_pre_);
+    if (chroma_lambda >= 0 && refu && refv && chroma_ready_) {
+      if (cudaMemcpyAsync(d_pre_mv_src_, d_pre_mv_, (size_t)nmb * 2 * sizeof(int),
+                          cudaMemcpyDeviceToDevice, stream_pre_) != cudaSuccess)
+        return false;
+      cuda::launch_chroma_refine(d_pre_y_, ref, d_pre_u_, refu, d_pre_v_, refv, w, h, w,
+                                 d_pre_mv_src_, d_pre_sad_, d_pre_mv_, d_pre_sad_, chroma_lambda,
+                                 stream_pre_);
+      pre_chroma_ = true;
+    } else {
+      pre_chroma_ = false;
+    }
+    if (cudaMemcpyAsync(h_pre_out_, d_pre_mv_, (size_t)nmb * 2 * sizeof(int),
+                        cudaMemcpyDeviceToHost, stream_pre_) != cudaSuccess ||
+        cudaMemcpyAsync(h_pre_out_ + (size_t)nmb * 2, d_pre_sad_, (size_t)nmb * sizeof(int),
+                        cudaMemcpyDeviceToHost, stream_pre_) != cudaSuccess)
+      return false;
+    pre_pending_ = true;
+    pre_nmb_ = nmb;
+    return cudaGetLastError() == cudaSuccess;
+  }
+
+  bool finish_preload_p_me(int *mv_xy, int *sad_out) override {
+    if (!pre_pending_ || !mv_xy || !sad_out)
+      return false;
+    if (cudaStreamSynchronize(stream_pre_) != cudaSuccess) {
+      pre_pending_ = false;
+      return false;
+    }
+    pre_pending_ = false;
+    const size_t nmb = (size_t)pre_nmb_;
+    std::memcpy(mv_xy, h_pre_out_, nmb * 2 * sizeof(int));
+    std::memcpy(sad_out, h_pre_out_ + nmb * 2, nmb * sizeof(int));
+    return true;
+  }
+
+  void drop_preload_p_me() override {
+    if (!pre_pending_)
+      return;
+    if (stream_pre_)
+      cudaStreamSynchronize(stream_pre_);
+    pre_pending_ = false;
+  }
+
+  bool start_rd_inter(const int *dx, const int *dy, int nmb, int nper, int q) override {
+    if (!ref_ready_ || !cur_chroma_ || !chroma_ready_ ||
+        nmb <= 0 || nper <= 0 || nmb > (int)mb_count_ || q < 1)
+      return false;
+    const size_t n = (size_t)nmb * (size_t)nper;
+    if (!ensure_rd(nmb, nper))
+      return false;
+    if (!len_ready_) {
+      unsigned char table[2 * 64 * 64];
+      mpeg4_copy_inter_rl_len(table);
+      cuda::upload_inter_rl_len(table);
+      len_ready_ = true;
+    }
+    const bool use_dev_mv = (!dx || !dy) && nper == 3 && d_mv_ && d_sad_;
+    if (!use_dev_mv) {
+      if (!dx || !dy)
+        return false;
+      std::memcpy(h_rd_dx_, dx, n * sizeof(int));
+      std::memcpy(h_rd_dy_, dy, n * sizeof(int));
+      if (cudaMemcpyAsync(d_rd_dx_, h_rd_dx_, n * sizeof(int), cudaMemcpyHostToDevice, stream_) !=
+              cudaSuccess ||
+          cudaMemcpyAsync(d_rd_dy_, h_rd_dy_, n * sizeof(int), cudaMemcpyHostToDevice, stream_) !=
+              cudaSuccess)
+        return false;
+    }
+    if (prof_)
+      cudaEventRecord(ev0_, stream_);
     cuda::launch_rd_inter(d_cur_, d_ref_, d_cur_u_, d_ref_u_, d_cur_v_, d_ref_v_, me_w_, me_h_,
-                          me_stride_, q, d_rd_dx_, d_rd_dy_, nmb, nper, d_rd_d_, d_rd_bits_,
-                          d_rd_cbp_, stream_);
-    if (cudaMemcpyAsync(h_rd_d_, d_rd_d_, n * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
-            cudaSuccess ||
-        cudaMemcpyAsync(h_rd_bits_, d_rd_bits_, n * sizeof(int), cudaMemcpyDeviceToHost, stream_) !=
-            cudaSuccess ||
+                          me_stride_, use_dev_mv ? nullptr : d_rd_dx_,
+                          use_dev_mv ? nullptr : d_rd_dy_, use_dev_mv ? d_mv_ : nullptr,
+                          use_dev_mv ? d_sad_ : nullptr, nmb, nper, q, d_rd_dct_, d_levels_,
+                          d_rd_dist_, d_rd_bits_, d_rd_cbp_, stream_);
+    if (prof_)
+      cudaEventRecord(ev1_, stream_);
+    if (cudaMemcpyAsync(h_rd_dist_, d_rd_dist_, n * sizeof(float), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
+        cudaMemcpyAsync(h_rd_bits_, d_rd_bits_, n * sizeof(int), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
         cudaMemcpyAsync(h_rd_cbp_, d_rd_cbp_, n * sizeof(int), cudaMemcpyDeviceToHost, stream_) !=
             cudaSuccess)
       return false;
+    rd_nper_ = nper;
+    return true;
+  }
+
+  bool finish_rd_inter(int nmb, int nper, float *dist, int *bits, int *cbp) override {
+    if (!dist || !bits || !cbp || nmb <= 0 || nper <= 0 || nmb > (int)rd_nmb_)
+      return false;
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
       return false;
-    std::memcpy(dist, h_rd_d_, n * sizeof(float));
+    const size_t n = (size_t)nmb * (size_t)nper;
+    std::memcpy(dist, h_rd_dist_, n * sizeof(float));
     std::memcpy(bits, h_rd_bits_, n * sizeof(int));
     std::memcpy(cbp, h_rd_cbp_, n * sizeof(int));
+    if (prof_) {
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, ev0_, ev1_);
+      rd_ms_ += ms;
+      rd_calls_++;
+    }
+    return true;
+  }
+
+  bool rd_inter_scores(const int *dx, const int *dy, int nmb, int nper, int q, float *dist,
+                       int *bits, int *cbp) override {
+    return start_rd_inter(dx, dy, nmb, nper, q) && finish_rd_inter(nmb, nper, dist, bits, cbp);
+  }
+
+  bool rd_trellis(const int *which, int nmb, int nper, int q, float lambda, int *coeffs,
+                  int *cbp) override {
+    if (!which || !coeffs || !cbp || nmb <= 0 || nper <= 0 || q < 1 || !d_rd_dct_ ||
+        nmb > (int)rd_nmb_)
+      return false;
+    if (cudaMemcpyAsync(d_which_, which, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
+                        stream_) != cudaSuccess)
+      return false;
+    cuda::launch_rd_trellis(d_rd_dct_, d_which_, nmb, nper, q, lambda, d_coef_, d_out_cbp_,
+                            stream_);
+    const size_t ncoef = (size_t)nmb * 384;
+    if (cudaMemcpyAsync(h_coef_, d_coef_, ncoef * sizeof(int), cudaMemcpyDeviceToHost, stream_) !=
+            cudaSuccess ||
+        cudaMemcpyAsync(h_out_cbp_, d_out_cbp_, (size_t)nmb * sizeof(int), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+      return false;
+    std::memcpy(coeffs, h_coef_, ncoef * sizeof(int));
+    std::memcpy(cbp, h_out_cbp_, (size_t)nmb * sizeof(int));
+    return true;
+  }
+
+  bool rd_gather_dct(const int *which, int nmb, int nper, float *dct) override {
+    if (!which || !dct || nmb <= 0 || nper <= 0 || !d_rd_dct_ || !d_gather_ || nmb > (int)rd_nmb_)
+      return false;
+    if (cudaMemcpyAsync(d_which_, which, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
+                        stream_) != cudaSuccess)
+      return false;
+    cuda::launch_rd_gather(d_rd_dct_, d_which_, nmb, nper, d_gather_, stream_);
+    const size_t floats = (size_t)nmb * 384;
+    if (cudaMemcpyAsync(h_rd_dct_, d_gather_, floats * sizeof(float), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+      return false;
+    std::memcpy(dct, h_rd_dct_, floats * sizeof(float));
+    return true;
+  }
+
+  bool start_gather_levels(const int *which, int nmb, int nper) override {
+    if (!which || nmb <= 0 || nper <= 0 || !d_levels_ || !h_which_ || nmb > (int)rd_nmb_)
+      return false;
+    std::memcpy(h_which_, which, (size_t)nmb * sizeof(int));
+    if (cudaMemcpyAsync(d_which_, h_which_, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
+                        stream_) != cudaSuccess)
+      return false;
+    cuda::launch_rd_gather_levels(d_levels_, d_which_, nmb, nper, d_lev_out_, stream_);
+    const size_t nlev = (size_t)nmb * 384;
+    if (cudaMemcpyAsync(h_lev_out_, d_lev_out_, nlev * sizeof(short), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess)
+      return false;
+    return !gather_ev_ || cudaEventRecord(gather_ev_, stream_) == cudaSuccess;
+  }
+
+  const short *finish_gather_levels() override {
+    if (!h_lev_out_)
+      return nullptr;
+    if (gather_ev_) {
+      if (cudaEventSynchronize(gather_ev_) != cudaSuccess)
+        return nullptr;
+    } else if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+      return nullptr;
+    }
+    return h_lev_out_;
+  }
+
+  bool rd_gather_levels(const int *which, int nmb, int nper, short *levels) override {
+    if (!levels || !start_gather_levels(which, nmb, nper))
+      return false;
+    const short *p = finish_gather_levels();
+    if (!p)
+      return false;
+    std::memcpy(levels, p, (size_t)nmb * 384 * sizeof(short));
     return true;
   }
 
@@ -238,10 +605,57 @@ public:
     return true;
   }
 
+  bool b_chroma(int slot, const unsigned char *u, const unsigned char *v, int w, int h,
+                int lambda, int *mv_fwd, int *sad_fwd, int *mv_bwd, int *sad_bwd) override {
+    if (slot < 0 || slot >= kBSlots || !u || !v || !mv_fwd || !mv_bwd || !sad_fwd || !sad_bwd ||
+        lambda < 0 || !d_ref_u_ || !d_next_u_ || !chroma_ready_)
+      return false;
+    BSlot &s = bslot_[slot];
+    const int nmb = (w >> 4) * (h >> 4);
+    if (!s.d_cur || !s.d_u || !s.d_mv_src || s.mb != nmb)
+      return false;
+    const size_t ch = (size_t)w * (size_t)h / 4;
+    std::memcpy(s.h_u, u, ch);
+    std::memcpy(s.h_v, v, ch);
+    if (cudaMemcpyAsync(s.d_u, s.h_u, ch, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(s.d_v, s.h_v, ch, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+      return false;
+    unsigned char *refs_y[2] = {d_next_y_, d_ref_};
+    unsigned char *refs_u[2] = {d_next_u_, d_ref_u_};
+    unsigned char *refs_v[2] = {d_next_v_, d_ref_v_};
+    int *mvs[2] = {mv_fwd, mv_bwd};
+    int *sads[2] = {sad_fwd, sad_bwd};
+    for (int dir = 0; dir < 2; dir++) {
+      int *dmv = s.d_mv + dir * nmb * 2;
+      int *dsad = s.d_sad + dir * nmb;
+      if (cudaMemcpyAsync(dmv, mvs[dir], (size_t)nmb * 2 * sizeof(int), cudaMemcpyHostToDevice,
+                          stream_) != cudaSuccess ||
+          cudaMemcpyAsync(dsad, sads[dir], (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
+                          stream_) != cudaSuccess ||
+          cudaMemcpyAsync(s.d_mv_src, dmv, (size_t)nmb * 2 * sizeof(int),
+                          cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+        return false;
+      cuda::launch_chroma_refine(s.d_cur, refs_y[dir], s.d_u, refs_u[dir], s.d_v, refs_v[dir], w,
+                                 h, w, s.d_mv_src, dsad, dmv, dsad, lambda, stream_);
+      if (cudaMemcpyAsync(s.h_out + dir * nmb * 2, dmv, (size_t)nmb * 2 * sizeof(int),
+                          cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+          cudaMemcpyAsync(s.h_out + nmb * 4 + dir * nmb, dsad, (size_t)nmb * sizeof(int),
+                          cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+        return false;
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+      return false;
+    std::memcpy(mv_fwd, s.h_out, (size_t)nmb * 2 * sizeof(int));
+    std::memcpy(mv_bwd, s.h_out + (size_t)nmb * 2, (size_t)nmb * 2 * sizeof(int));
+    std::memcpy(sad_fwd, s.h_out + (size_t)nmb * 4, (size_t)nmb * sizeof(int));
+    std::memcpy(sad_bwd, s.h_out + (size_t)nmb * 5, (size_t)nmb * sizeof(int));
+    return true;
+  }
+
   bool estimate_motion(const unsigned char *cur, const unsigned char *ref,
                        int w, int h, int stride, int range, int skip_sad,
                        int *mv_xy, int *sad_out) override {
-    if (!start_estimate_motion(cur, ref, w, h, stride, range, skip_sad, nullptr, nullptr))
+    if (!start_estimate_motion(cur, ref, w, h, stride, range, skip_sad, nullptr, nullptr, -1))
       return false;
     return finish_estimate_motion(mv_xy, sad_out);
   }
@@ -268,7 +682,8 @@ private:
   /* One B-VOP in flight: its luma, forward + backward results, and the event after both. */
   struct BSlot {
     unsigned char *d_cur = nullptr, *h_cur = nullptr;
-    int *d_mv = nullptr, *d_sad = nullptr, *h_out = nullptr;
+    unsigned char *d_u = nullptr, *d_v = nullptr, *h_u = nullptr, *h_v = nullptr;
+    int *d_mv = nullptr, *d_mv_src = nullptr, *d_sad = nullptr, *h_out = nullptr;
     cudaEvent_t done = nullptr, ev[4] = {};
     int mb = 0;
     int started = 0; /* bit 0 forward queued, bit 1 backward queued */
@@ -277,17 +692,30 @@ private:
 
   unsigned char *d_cur_ = nullptr;
   unsigned char *d_ref_ = nullptr;
+  unsigned char *d_next_y_ = nullptr, *d_next_u_ = nullptr, *d_next_v_ = nullptr;
+  unsigned char *h_rec_y_ = nullptr, *h_rec_u_ = nullptr, *h_rec_v_ = nullptr;
+  unsigned char *d_kind_ = nullptr, *h_kind_ = nullptr;
+  int *d_rmv_ = nullptr, *d_rcbp_ = nullptr, *h_rmv_ = nullptr, *h_rcbp_ = nullptr;
+  short *d_rcoef_ = nullptr, *h_rcoef_ = nullptr, *d_rintra_ = nullptr;
+  int *d_ridx_ = nullptr, *h_ridx_ = nullptr;
+  bool recon_pending_ = false;
+  int recon_w_ = 0, recon_h_ = 0;
   unsigned char *d_cur_u_ = nullptr, *d_cur_v_ = nullptr, *d_ref_u_ = nullptr, *d_ref_v_ = nullptr;
-  int *d_mv_ = nullptr;
-  int *d_sad_ = nullptr;
+  int *d_mv_ = nullptr, *d_mv_src_ = nullptr;
+  int *d_sad_ = nullptr, *d_sad_out_ = nullptr;
   unsigned char *h_cur_ = nullptr, *h_ref_ = nullptr;
   unsigned char *h_cur_u_ = nullptr, *h_cur_v_ = nullptr, *h_ref_u_ = nullptr, *h_ref_v_ = nullptr;
   int *h_out_ = nullptr;
-  int *d_rd_dx_ = nullptr, *d_rd_dy_ = nullptr, *d_rd_bits_ = nullptr, *d_rd_cbp_ = nullptr;
-  float *d_rd_d_ = nullptr;
-  int *h_rd_bits_ = nullptr, *h_rd_cbp_ = nullptr;
-  float *h_rd_d_ = nullptr;
-  size_t rd_n_ = 0;
+  int *d_rd_dx_ = nullptr, *d_rd_dy_ = nullptr, *h_rd_dx_ = nullptr, *h_rd_dy_ = nullptr;
+  int *d_rd_bits_ = nullptr, *d_rd_cbp_ = nullptr, *h_rd_bits_ = nullptr, *h_rd_cbp_ = nullptr;
+  int *d_which_ = nullptr, *h_which_ = nullptr, *d_coef_ = nullptr, *h_coef_ = nullptr;
+  int *d_out_cbp_ = nullptr, *h_out_cbp_ = nullptr;
+  float *d_rd_dct_ = nullptr, *d_rd_dist_ = nullptr, *h_rd_dist_ = nullptr;
+  float *d_gather_ = nullptr, *h_rd_dct_ = nullptr;
+  short *d_levels_ = nullptr, *d_lev_out_ = nullptr, *h_lev_out_ = nullptr;
+  size_t rd_nmb_ = 0;
+  int rd_nper_ = 0;
+  bool len_ready_ = false;
   BSlot bslot_[kBSlots];
   float *d_dct_ = nullptr;
   size_t plane_bytes_ = 0;
@@ -297,8 +725,18 @@ private:
   bool ref_ready_ = false;
   bool chroma_ready_ = false;
   bool cur_chroma_ = false;
+  bool chroma_queued_ = false;
   int me_w_ = 0, me_h_ = 0, me_stride_ = 0;
   cudaStream_t stream_ = nullptr;
+  cudaStream_t stream_pre_ = nullptr;
+  cudaEvent_t recon_ev_ = nullptr;
+  cudaEvent_t gather_ev_ = nullptr;
+  unsigned char *d_pre_y_ = nullptr, *d_pre_u_ = nullptr, *d_pre_v_ = nullptr;
+  unsigned char *h_pre_y_ = nullptr, *h_pre_u_ = nullptr, *h_pre_v_ = nullptr;
+  int *d_pre_mv_ = nullptr, *d_pre_mv_src_ = nullptr, *d_pre_sad_ = nullptr, *h_pre_out_ = nullptr;
+  size_t pre_plane_ = 0, pre_mb_ = 0;
+  int pre_nmb_ = 0;
+  bool pre_pending_ = false, pre_chroma_ = false;
   bool pending_ = false;
   int pending_mb_ = 0;
   int pending_sets_ = 0;
@@ -306,6 +744,10 @@ private:
   cudaEvent_t ev0_ = nullptr, ev1_ = nullptr;
   double prof_ms_ = 0.0;
   int prof_calls_ = 0;
+  double rd_ms_ = 0.0;
+  int rd_calls_ = 0;
+  double ch_ms_ = 0.0;
+  int ch_calls_ = 0;
 
   bool upload_plane(const unsigned char *src, int w, int h, int stride, unsigned char *&dev,
                     unsigned char *&host) {
@@ -373,12 +815,17 @@ private:
 
   void free_slot(BSlot &s) {
     cudaFree(s.d_cur);
+    cudaFree(s.d_u);
+    cudaFree(s.d_v);
     cudaFree(s.d_mv);
+    cudaFree(s.d_mv_src);
     cudaFree(s.d_sad);
     cudaFreeHost(s.h_cur);
+    cudaFreeHost(s.h_u);
+    cudaFreeHost(s.h_v);
     cudaFreeHost(s.h_out);
-    s.d_cur = s.h_cur = nullptr;
-    s.d_mv = s.d_sad = s.h_out = nullptr;
+    s.d_cur = s.h_cur = s.d_u = s.d_v = s.h_u = s.h_v = nullptr;
+    s.d_mv = s.d_mv_src = s.d_sad = s.h_out = nullptr;
     s.plane = s.mbs = 0;
     s.started = 0;
   }
@@ -395,7 +842,12 @@ private:
     free_slot(s);
     if (cudaMalloc(&s.d_cur, plane_bytes_) != cudaSuccess ||
         cudaHostAlloc(&s.h_cur, plane_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&s.d_u, chroma_bytes_) != cudaSuccess ||
+        cudaMalloc(&s.d_v, chroma_bytes_) != cudaSuccess ||
+        cudaHostAlloc(&s.h_u, chroma_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&s.h_v, chroma_bytes_, cudaHostAllocDefault) != cudaSuccess ||
         cudaMalloc(&s.d_mv, mb_count_ * 4 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&s.d_mv_src, mb_count_ * 2 * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&s.d_sad, mb_count_ * 2 * sizeof(int)) != cudaSuccess ||
         cudaHostAlloc(&s.h_out, mb_count_ * 6 * sizeof(int), cudaHostAllocDefault) !=
             cudaSuccess) {
@@ -411,12 +863,31 @@ private:
     cudaStreamSynchronize(stream_);
     cudaFree(d_cur_);
     cudaFree(d_ref_);
+    cudaFree(d_next_y_);
+    cudaFree(d_next_u_);
+    cudaFree(d_next_v_);
+    cudaFreeHost(h_rec_y_);
+    cudaFreeHost(h_rec_u_);
+    cudaFreeHost(h_rec_v_);
+    cudaFree(d_kind_);
+    cudaFreeHost(h_kind_);
+    cudaFree(d_rmv_);
+    cudaFreeHost(h_rmv_);
+    cudaFree(d_rcbp_);
+    cudaFreeHost(h_rcbp_);
+    cudaFree(d_rcoef_);
+    cudaFreeHost(h_rcoef_);
+    cudaFree(d_rintra_);
+    cudaFree(d_ridx_);
+    cudaFreeHost(h_ridx_);
     cudaFree(d_cur_u_);
     cudaFree(d_cur_v_);
     cudaFree(d_ref_u_);
     cudaFree(d_ref_v_);
     cudaFree(d_mv_);
+    cudaFree(d_mv_src_);
     cudaFree(d_sad_);
+    cudaFree(d_sad_out_);
     cudaFreeHost(h_cur_);
     cudaFreeHost(h_ref_);
     cudaFreeHost(h_cur_u_);
@@ -426,24 +897,46 @@ private:
     cudaFreeHost(h_out_);
     cudaFree(d_rd_dx_);
     cudaFree(d_rd_dy_);
-    cudaFree(d_rd_d_);
+    cudaFreeHost(h_rd_dx_);
+    cudaFreeHost(h_rd_dy_);
     cudaFree(d_rd_bits_);
     cudaFree(d_rd_cbp_);
-    cudaFreeHost(h_rd_d_);
+    cudaFree(d_which_);
+    cudaFreeHost(h_which_);
+    cudaFree(d_coef_);
+    cudaFree(d_out_cbp_);
+    cudaFreeHost(h_coef_);
+    cudaFreeHost(h_out_cbp_);
+    cudaFree(d_rd_dct_);
+    cudaFree(d_rd_dist_);
+    cudaFree(d_gather_);
+    cudaFree(d_levels_);
+    cudaFree(d_lev_out_);
+    cudaFreeHost(h_lev_out_);
     cudaFreeHost(h_rd_bits_);
     cudaFreeHost(h_rd_cbp_);
+    cudaFreeHost(h_rd_dist_);
+    cudaFreeHost(h_rd_dct_);
     for (BSlot &s : bslot_)
       free_slot(s);
     d_cur_ = d_ref_ = d_cur_u_ = d_cur_v_ = d_ref_u_ = d_ref_v_ = nullptr;
+    d_next_y_ = d_next_u_ = d_next_v_ = h_rec_y_ = h_rec_u_ = h_rec_v_ = nullptr;
+    d_kind_ = h_kind_ = nullptr;
+    d_rmv_ = d_rcbp_ = h_rmv_ = h_rcbp_ = nullptr;
+    d_rcoef_ = h_rcoef_ = d_rintra_ = nullptr;
+    d_ridx_ = h_ridx_ = nullptr;
+    recon_pending_ = false;
     h_cur_ = h_ref_ = h_cur_u_ = h_cur_v_ = h_ref_u_ = h_ref_v_ = nullptr;
     h_out_ = nullptr;
-    d_mv_ = d_sad_ = nullptr;
-    d_rd_dx_ = d_rd_dy_ = d_rd_bits_ = d_rd_cbp_ = nullptr;
-    d_rd_d_ = h_rd_d_ = nullptr;
+    d_mv_ = d_mv_src_ = d_sad_ = d_sad_out_ = nullptr;
+    d_rd_dx_ = d_rd_dy_ = h_rd_dx_ = h_rd_dy_ = d_rd_bits_ = d_rd_cbp_ = d_which_ = h_which_ = d_coef_ = d_out_cbp_ = nullptr;
+    h_coef_ = h_out_cbp_ = nullptr;
     h_rd_bits_ = h_rd_cbp_ = nullptr;
+    d_rd_dct_ = d_rd_dist_ = d_gather_ = h_rd_dist_ = h_rd_dct_ = nullptr;
+    d_levels_ = d_lev_out_ = h_lev_out_ = nullptr;
     plane_bytes_ = chroma_bytes_ = 0;
     mb_count_ = 0;
-    rd_n_ = 0;
+    rd_nmb_ = 0;
     ref_ready_ = chroma_ready_ = cur_chroma_ = false;
   }
 
@@ -467,50 +960,121 @@ private:
           cudaHostAlloc(&h_cur_u_, ch, cudaHostAllocDefault) != cudaSuccess ||
           cudaHostAlloc(&h_cur_v_, ch, cudaHostAllocDefault) != cudaSuccess ||
           cudaHostAlloc(&h_ref_u_, ch, cudaHostAllocDefault) != cudaSuccess ||
-          cudaHostAlloc(&h_ref_v_, ch, cudaHostAllocDefault) != cudaSuccess)
+          cudaHostAlloc(&h_ref_v_, ch, cudaHostAllocDefault) != cudaSuccess ||
+          cudaMalloc(&d_next_y_, plane) != cudaSuccess ||
+          cudaMalloc(&d_next_u_, ch) != cudaSuccess ||
+          cudaMalloc(&d_next_v_, ch) != cudaSuccess ||
+          cudaHostAlloc(&h_rec_y_, plane, cudaHostAllocDefault) != cudaSuccess ||
+          cudaHostAlloc(&h_rec_u_, ch, cudaHostAllocDefault) != cudaSuccess ||
+          cudaHostAlloc(&h_rec_v_, ch, cudaHostAllocDefault) != cudaSuccess)
         return false;
       plane_bytes_ = plane;
       chroma_bytes_ = ch;
     }
     if (mb > mb_count_) {
       cudaFree(d_mv_);
+      cudaFree(d_mv_src_);
       cudaFree(d_sad_);
+      cudaFree(d_sad_out_);
       cudaFreeHost(h_out_);
-      d_mv_ = d_sad_ = h_out_ = nullptr;
+      cudaFree(d_kind_);
+      cudaFreeHost(h_kind_);
+      cudaFree(d_rmv_);
+      cudaFreeHost(h_rmv_);
+      cudaFree(d_rcbp_);
+      cudaFreeHost(h_rcbp_);
+      cudaFree(d_rcoef_);
+      cudaFreeHost(h_rcoef_);
+      cudaFree(d_rintra_);
+      cudaFree(d_ridx_);
+      cudaFreeHost(h_ridx_);
+      d_mv_ = d_mv_src_ = d_sad_ = d_sad_out_ = h_out_ = nullptr;
+      d_kind_ = h_kind_ = nullptr;
+      d_rmv_ = d_rcbp_ = h_rmv_ = h_rcbp_ = nullptr;
+      d_rcoef_ = h_rcoef_ = d_rintra_ = nullptr;
+      d_ridx_ = h_ridx_ = nullptr;
       if (cudaMalloc(&d_mv_, mb * 2 * sizeof(int)) != cudaSuccess ||
+          cudaMalloc(&d_mv_src_, mb * 2 * sizeof(int)) != cudaSuccess ||
           cudaMalloc(&d_sad_, mb * sizeof(int)) != cudaSuccess ||
-          cudaHostAlloc(&h_out_, mb * 3 * sizeof(int), cudaHostAllocDefault) != cudaSuccess)
+          cudaMalloc(&d_sad_out_, mb * sizeof(int)) != cudaSuccess ||
+          cudaHostAlloc(&h_out_, mb * 3 * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+          cudaMalloc(&d_kind_, mb) != cudaSuccess ||
+          cudaHostAlloc(&h_kind_, mb, cudaHostAllocDefault) != cudaSuccess ||
+          cudaMalloc(&d_rmv_, mb * 2 * sizeof(int)) != cudaSuccess ||
+          cudaHostAlloc(&h_rmv_, mb * 2 * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+          cudaMalloc(&d_rcbp_, mb * sizeof(int)) != cudaSuccess ||
+          cudaHostAlloc(&h_rcbp_, mb * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+          cudaMalloc(&d_rcoef_, mb * 384 * sizeof(short)) != cudaSuccess ||
+          cudaHostAlloc(&h_rcoef_, mb * 384 * sizeof(short), cudaHostAllocDefault) != cudaSuccess ||
+          cudaMalloc(&d_rintra_, mb * 384 * sizeof(short)) != cudaSuccess ||
+          cudaMalloc(&d_ridx_, mb * sizeof(int)) != cudaSuccess ||
+          cudaHostAlloc(&h_ridx_, mb * sizeof(int), cudaHostAllocDefault) != cudaSuccess)
         return false;
       mb_count_ = mb;
     }
     return d_cur_ && d_ref_ && d_mv_ && d_sad_ && h_out_;
   }
 
-  bool ensure_rd(size_t n) {
-    if (n <= rd_n_ && d_rd_dx_)
+  bool ensure_rd(int nmb, int nper) {
+    const size_t n = (size_t)nmb * (size_t)nper;
+    if ((size_t)nmb <= rd_nmb_ && d_rd_dx_ && d_rd_dct_ && d_gather_)
       return true;
     cudaFree(d_rd_dx_);
     cudaFree(d_rd_dy_);
-    cudaFree(d_rd_d_);
+    cudaFreeHost(h_rd_dx_);
+    cudaFreeHost(h_rd_dy_);
     cudaFree(d_rd_bits_);
     cudaFree(d_rd_cbp_);
-    cudaFreeHost(h_rd_d_);
+    cudaFree(d_which_);
+    cudaFreeHost(h_which_);
+    cudaFree(d_coef_);
+    cudaFree(d_out_cbp_);
+    cudaFreeHost(h_coef_);
+    cudaFreeHost(h_out_cbp_);
+    cudaFree(d_rd_dct_);
+    cudaFree(d_rd_dist_);
+    cudaFree(d_gather_);
+    cudaFree(d_levels_);
+    cudaFree(d_lev_out_);
+    cudaFreeHost(h_lev_out_);
     cudaFreeHost(h_rd_bits_);
     cudaFreeHost(h_rd_cbp_);
-    d_rd_dx_ = d_rd_dy_ = d_rd_bits_ = d_rd_cbp_ = nullptr;
-    d_rd_d_ = h_rd_d_ = nullptr;
+    cudaFreeHost(h_rd_dist_);
+    cudaFreeHost(h_rd_dct_);
+    d_rd_dx_ = d_rd_dy_ = h_rd_dx_ = h_rd_dy_ = d_rd_bits_ = d_rd_cbp_ = d_which_ = h_which_ = d_coef_ = d_out_cbp_ = nullptr;
+    h_coef_ = h_out_cbp_ = nullptr;
     h_rd_bits_ = h_rd_cbp_ = nullptr;
-    rd_n_ = 0;
+    d_rd_dct_ = d_rd_dist_ = d_gather_ = h_rd_dist_ = h_rd_dct_ = nullptr;
+    d_levels_ = d_lev_out_ = h_lev_out_ = nullptr;
+    rd_nmb_ = 0;
+    const size_t dct_floats = n * 384;
+    const size_t one_floats = (size_t)nmb * 384;
     if (cudaMalloc(&d_rd_dx_, n * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_rd_dy_, n * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&d_rd_d_, n * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc(&h_rd_dx_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_rd_dy_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
         cudaMalloc(&d_rd_bits_, n * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_rd_cbp_, n * sizeof(int)) != cudaSuccess ||
-        cudaHostAlloc(&h_rd_d_, n * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&d_rd_dist_, n * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_rd_dct_, dct_floats * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_which_, (size_t)nmb * sizeof(int)) != cudaSuccess ||
+        cudaHostAlloc(&h_which_, (size_t)nmb * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&d_coef_, (size_t)nmb * 384 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_out_cbp_, (size_t)nmb * sizeof(int)) != cudaSuccess ||
+        cudaHostAlloc(&h_coef_, (size_t)nmb * 384 * sizeof(int), cudaHostAllocDefault) !=
+            cudaSuccess ||
+        cudaHostAlloc(&h_out_cbp_, (size_t)nmb * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&d_gather_, one_floats * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_levels_, dct_floats * sizeof(short)) != cudaSuccess ||
+        cudaMalloc(&d_lev_out_, one_floats * sizeof(short)) != cudaSuccess ||
+        cudaHostAlloc(&h_lev_out_, one_floats * sizeof(short), cudaHostAllocDefault) !=
+            cudaSuccess ||
         cudaHostAlloc(&h_rd_bits_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_rd_cbp_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess)
+        cudaHostAlloc(&h_rd_cbp_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_rd_dist_, n * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_rd_dct_, one_floats * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
       return false;
-    rd_n_ = n;
+    rd_nmb_ = (size_t)nmb;
     return true;
   }
 

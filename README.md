@@ -2,16 +2,16 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-Версия **0.4.1** (снимок 2026-10-05). Лицензия [MIT](LICENSE).
+Версия **0.9.0** (2026-10-24). Лицензия [MIT](LICENSE).
 
 ## Зачем это
 
-Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME на CUDA, DCT/quant/VLC на CPU.
+Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME, RD/DCT inter, chroma и recon P-VOP на CUDA, VLC на CPU.
 
-## Что умеет 0.4.1
+## Что умеет 0.7.0
 
 - I-VOP / P-VOP / B-VOP (`--bframes` — максимум B подряд, по умолчанию 2; `0` = IPPP). Число B адаптивное: на резком движении кадр идёт как P, как в XviD.
-- Качество за один проход на уровне 2-pass `xvid_encraw` с профилем StaxRip «XviD 192» (VHQ 4, trellis): BD-rate по VMAF −1.4%, по PSNR −4.9% на бенче. Trellis quantization, RD-выбор режима MB в P-VOP, GOP 100 ([docs/STATUS.md](docs/STATUS.md)).
+- Качество за один проход против 2-pass `xvid_encraw` (StaxRip «XviD 192»): на шести клипах 0.7.0 даёт BD-rate VMAF −3.7%, PSNR +1.2%. RD inter на GPU (уровни H.263, без trellis победителя), GOP 100 ([docs/STATUS.md](docs/STATUS.md)).
 - NTSC 23.976 в AVI и в VOL — одна дробь `24000/1001` (MediaInfo без второй строки Original 23976/1000).
 - GUI показывает, что видео кодирует libxvidgpu, и проверяет подпись в готовом файле. Кнопка «Стоп» (API: `xvidgpu_job.should_stop`).
 - CUDA ME (half-pel в битстриме), NVDEC + `scale_cuda` на входе, mux MP3 192 kbps 48 kHz.
@@ -46,8 +46,8 @@ cmake --build build-cuda
 
 | Документ | Содержание |
 |----------|------------|
-| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.4.1: скорость, качество, инварианты |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | P0–P4 закрыты; что дальше |
+| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.4.1 и замер 0.7.0: скорость, качество, инварианты |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Скорость: 0.5.0–0.9.0. На `hard80` тот же файл, около 700 fps |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Швы и поток кадра |
 | [docs/API.md](docs/API.md) | Контракт `xvidgpu.h` |
 | [docs/PORTABLE.md](docs/PORTABLE.md) | Папка для чужой машины |

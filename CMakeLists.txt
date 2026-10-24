@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 # CMP0104: require explicit CUDA architectures (set early so CUDA targets get it)
 cmake_policy(SET CMP0104 NEW)
-project(libxvidgpu VERSION 0.4.1 LANGUAGES CXX)
+project(libxvidgpu VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

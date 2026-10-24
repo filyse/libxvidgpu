@@ -1,4 +1,4 @@
-xvidgpu 0.4.1 — portable (Windows x64)
+xvidgpu 0.9.0 — portable (Windows x64)
 
 Что внутри
   xvidgpuGUI.exe   окно: вход, AVI, прогресс
@@ -19,4 +19,4 @@ xvidgpu 0.4.1 — portable (Windows x64)
   CUDA Toolkit и Visual Studio на целевой машине не нужны.
   NVENC не используется: в диспетчере Video Encode = 0% — так и должно быть.
 
-Не обещаем ровный FPS на всём ролике: лёгкие сцены ~470, тяжёлые ~320 (720x400 / 1500 kbps).
+На 720x400 / 1500 kbps полный ролик держит около 590–600 fps.

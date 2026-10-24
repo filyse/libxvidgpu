@@ -602,7 +602,19 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   bool pre_on = false;
   auto start_pre = [&]() {
     pre_on = true;
-    pre = std::thread([&] { pre_rd = read_into(yuv_next.data()); });
+    pre = std::thread([&] {
+      pre_rd = read_into(yuv_next.data());
+      if (pre_rd == 0) {
+        xvidgpu_frame hf = {};
+        hf.y = yuv_next.data();
+        hf.u = hf.y + ysz;
+        hf.v = hf.u + uvsz;
+        hf.stride_y = (int)p.width;
+        hf.stride_u = (int)(p.width / 2);
+        hf.stride_v = hf.stride_u;
+        xvidgpu_hint_next_frame(enc, &hf);
+      }
+    });
   };
   auto join_pre = [&]() {
     if (!pre_on)

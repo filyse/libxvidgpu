@@ -56,9 +56,13 @@ void write_intra_block_coeffs(BitstreamWriter &bs, const int coeffs[64], int dc_
 
 /** Inter: 64 TCOEFF with inter VLC, including DC. */
 void write_inter_block_coeffs(BitstreamWriter &bs, const int coeffs[64]);
+void write_inter_block_coeffs(BitstreamWriter &bs, const short *coeffs);
 
 /** Bits of one inter TCOEF (run, level, last) including sign and escapes. */
 int inter_rl_bits(int run, int level, int last);
+
+/** 2×64×64 inter RL code lengths, layout [last][run][abs level]. */
+void mpeg4_copy_inter_rl_len(unsigned char *dst);
 
 /** Bit counts of what write_* would emit, for rate-distortion decisions.
  *  cbp: bit 5..2 = luma blocks 0..3, bit 1..0 = U, V. */

@@ -72,8 +72,14 @@ XVIDGPU_API int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame,
  */
 XVIDGPU_API int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out);
 
-/** Library version string, e.g. "0.4.1". */
+/** Library version string, e.g. "0.9.0". */
 XVIDGPU_API const char *xvidgpu_version(void);
+
+/**
+ * The next input frame is fully in memory. Safe from the reader thread.
+ * The encoder may start that frame's ME while it is still writing the current one.
+ */
+XVIDGPU_API void xvidgpu_hint_next_frame(xvidgpu_encoder *enc, const xvidgpu_frame *frame);
 
 /** "cuda" if this build linked a working CUDA backend, else "cpu". */
 XVIDGPU_API const char *xvidgpu_backend_name(void);
