@@ -810,6 +810,8 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
                 (elapsed > 1e-6) ? encoded / elapsed : 0.0,
                 bytes_out / (1024.0 * 1024.0));
   emit_log(job, line);
+  std::snprintf(line, sizeof(line), "рендер: %s (%.1f с)", fmt_eta(elapsed).c_str(), elapsed);
+  emit_log(job, line);
   return 0;
 }
 

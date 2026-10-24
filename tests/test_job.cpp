@@ -11,6 +11,8 @@
 
 static int g_progress_calls = 0;
 static int g_log_lines = 0;
+static int g_saw_encoded = 0;
+static int g_saw_render = 0;
 static char g_last_log[256];
 
 static void on_progress(void *, double, unsigned, unsigned, double, double, unsigned long long) {
@@ -19,8 +21,13 @@ static void on_progress(void *, double, unsigned, unsigned, double, double, unsi
 
 static void on_log(void *, const char *line) {
   g_log_lines++;
-  if (line)
-    std::snprintf(g_last_log, sizeof(g_last_log), "%s", line);
+  if (!line)
+    return;
+  std::snprintf(g_last_log, sizeof(g_last_log), "%s", line);
+  if (std::strstr(line, "encoded"))
+    g_saw_encoded = 1;
+  if (std::strstr(line, "рендер:"))
+    g_saw_render = 1;
 }
 
 static int stop_after_two(void *) { return g_progress_calls >= 2; }
@@ -72,7 +79,7 @@ int main() {
     std::fprintf(stderr, "FAIL: progress calls %d (want %u)\n", g_progress_calls, nframes);
     return 1;
   }
-  if (g_log_lines < 2 || !std::strstr(g_last_log, "encoded")) {
+  if (g_log_lines < 2 || !g_saw_encoded || !g_saw_render) {
     std::fprintf(stderr, "FAIL: log lines %d last='%s'\n", g_log_lines, g_last_log);
     return 1;
   }

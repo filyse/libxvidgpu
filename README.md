@@ -2,7 +2,7 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-Версия **0.14.1** (2026-10-24). Лицензия [MIT](LICENSE).
+Версия **0.15.0** (2026-10-24). Лицензия [MIT](LICENSE).
 
 ## Зачем это
 
@@ -47,7 +47,7 @@ cmake --build build-cuda
 | Документ | Содержание |
 |----------|------------|
 | [docs/STATUS.md](docs/STATUS.md) | Снимок 0.4.1 и замер 0.7.0: скорость, качество, инварианты |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Скорость: 0.5.0–0.14.1. На `hard80` то же видео, CLI около 900–1000 fps |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Скорость: 0.5.0–0.15.0. На `hard80` то же видео, CLI около 900–1000 fps |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Швы и поток кадра |
 | [docs/API.md](docs/API.md) | Контракт `xvidgpu.h` |
 | [docs/PORTABLE.md](docs/PORTABLE.md) | Папка для чужой машины |

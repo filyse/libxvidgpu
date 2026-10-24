@@ -283,12 +283,12 @@ public:
     cuda::launch_recon(d_ref_, d_ref_u_, d_ref_v_, d_next_y_, d_next_u_, d_next_v_, dk, dmv, dcbp,
                        d_lev_out_, n_intra > 0 ? dintra : nullptr, n_intra > 0 ? didx : nullptr, nmb,
                        q, w, h, stream_);
-    if (recon_ev_)
-      cudaEventRecord(recon_ev_, stream_);
     const size_t ysz = (size_t)w * (size_t)h, csz = ysz / 4;
     if (cudaMemcpyAsync(h_rec_y_, d_next_y_, ysz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
         cudaMemcpyAsync(h_rec_u_, d_next_u_, csz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
         cudaMemcpyAsync(h_rec_v_, d_next_v_, csz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+      return false;
+    if (recon_ev_ && cudaEventRecord(recon_ev_, stream_) != cudaSuccess)
       return false;
     recon_w_ = w;
     recon_h_ = h;
@@ -303,7 +303,12 @@ public:
   bool finish_recon(unsigned char *rec_y, unsigned char *rec_u, unsigned char *rec_v) override {
     if (!recon_pending_ || !rec_y || !rec_u || !rec_v)
       return false;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+    if (recon_ev_) {
+      if (cudaEventSynchronize(recon_ev_) != cudaSuccess) {
+        recon_pending_ = false;
+        return false;
+      }
+    } else if (cudaStreamSynchronize(stream_) != cudaSuccess) {
       recon_pending_ = false;
       return false;
     }

@@ -70,18 +70,22 @@ void quantize_inter_trellis(float *block, int qscale, float lambda) {
   float dist[64][2];
   int last_pos = -1;
   zp[0] = 0.f;
+  const float dead = (float)qadd;
   for (int i = 0; i < 64; i++) {
     const float v = block[zigzag_8x8[i]];
     const float a = std::fabs(v);
     neg[i] = v < 0.f;
     c[i] = a;
     zp[i + 1] = zp[i] + a * a;
+    ncand[i] = 0;
+    /* Below qadd the nearest nonzero level is farther than zero, so this coeff stays uncoded. */
+    if (a <= dead)
+      continue;
     int lv = (int)(a / (float)qmul);
     const float up = a - (float)((lv + 1) * qmul + qadd);
     const float dn = lv ? a - (float)(lv * qmul + qadd) : a;
     if (up * up < dn * dn) lv++;
     lv = std::min(lv, 2047);
-    ncand[i] = 0;
     for (int l = lv; l >= std::max(1, lv - 1); l--) {
       const float e = a - (float)(l * qmul + qadd);
       cand[i][ncand[i]] = l;
