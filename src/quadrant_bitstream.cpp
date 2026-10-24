@@ -1,6 +1,7 @@
 #include "quadrant_bitstream.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 
 namespace xvidgpu {
 
@@ -82,14 +83,29 @@ void BitstreamWriter::append(const BitstreamWriter &o) {
   }
   const unsigned char *p = o.buf_.data();
   const size_t full = o.buf_.size() - 1;
-  size_t i = 0;
-  for (; i + 4 <= full; i += 4)
-    put_bits(32, ((unsigned)p[i] << 24) | ((unsigned)p[i + 1] << 16) |
-                 ((unsigned)p[i + 2] << 8) | p[i + 3]);
-  for (; i < full; i++)
-    put_bits(8, p[i]);
   const int tail = o.bit_pos_ == 0 ? 8 : (int)o.bit_pos_;
-  put_bits(tail, (unsigned)p[full] >> (8 - tail));
+  const int shift = (int)bit_pos_;
+  unsigned char carry = buf_.back();
+  buf_.pop_back();
+  buf_.reserve(buf_.size() + full + 2);
+  for (size_t i = 0; i < full; i++) {
+    buf_.push_back((unsigned char)(carry | (p[i] >> shift)));
+    carry = (unsigned char)(p[i] << (8 - shift));
+  }
+  const unsigned bits = (unsigned)p[full] >> (8 - tail);
+  const int room = 8 - shift;
+  if (tail < room) {
+    buf_.push_back((unsigned char)(carry | (bits << (room - tail))));
+    bit_pos_ = (size_t)(shift + tail);
+  } else if (tail == room) {
+    buf_.push_back((unsigned char)(carry | bits));
+    bit_pos_ = 8;
+  } else {
+    buf_.push_back((unsigned char)(carry | (bits >> (tail - room))));
+    const int left = tail - room;
+    buf_.push_back((unsigned char)(bits << (8 - left)));
+    bit_pos_ = (size_t)left;
+  }
 }
 
 void BitstreamWriter::mpeg4_stuffing() {

@@ -42,6 +42,27 @@ __device__ int clip_xy(int v, int lo, int hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
+__device__ unsigned load4(const unsigned char *p) {
+  return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+/* (a+b+1)>>1 per byte, no cross-byte carry. */
+__device__ unsigned uavg2(unsigned a, unsigned b) {
+  return (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7fu);
+}
+
+/* (a+b+c+d+2)>>2 per byte. Sums stay in 16-bit lanes so bytes do not spill. */
+__device__ unsigned qavg4(unsigned a, unsigned b, unsigned c, unsigned d) {
+  const unsigned m = 0x00ff00ffu;
+  const unsigned e = (a & m) + (b & m) + (c & m) + (d & m);
+  const unsigned o = ((a >> 8) & m) + ((b >> 8) & m) + ((c >> 8) & m) + ((d >> 8) & m);
+  const unsigned el = ((e & 0xffffu) + 2u) >> 2;
+  const unsigned eh = ((e >> 16) + 2u) >> 2;
+  const unsigned ol = ((o & 0xffffu) + 2u) >> 2;
+  const unsigned oh = ((o >> 16) + 2u) >> 2;
+  return (el & 255u) | ((ol & 255u) << 8) | ((eh & 255u) << 16) | ((oh & 255u) << 24);
+}
+
 /* rounding_type=0: (a+b+1)>>1 ; both-odd: (a+b+c+d+2)>>2.
  * 8 of the 256 pixels of a 16x16 candidate (row lane/2, half lane&1), same rounding and edge
  * clamping as sad16_hp. A warp sums one candidate. */
@@ -50,29 +71,41 @@ __device__ int sad8_hp_part(const unsigned char cur[256], const unsigned char *_
   const int y = lane >> 1, xs = (lane & 1) * 8;
   const bool inside = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
   int s = 0;
-  for (int x = xs; x < xs + 8; x++) {
-    int a, b, c, d;
-    if (inside) {
-      const unsigned char *p = ref + (y0 + y) * stride + (x0 + x);
-      a = p[0];
-      b = hx ? p[1] : a;
-      c = hy ? p[stride] : a;
-      d = (hx && hy) ? p[stride + 1] : a;
+  if (inside) {
+    const unsigned char *crow = cur + y * 16 + xs;
+    const unsigned char *p = ref + (y0 + y) * stride + (x0 + xs);
+    const unsigned char *p1 = p + stride;
+    unsigned r0, r1;
+    if (!hx && !hy) {
+      r0 = load4(p);
+      r1 = load4(p + 4);
+    } else if (hx && !hy) {
+      r0 = uavg2(load4(p), load4(p + 1));
+      r1 = uavg2(load4(p + 4), load4(p + 5));
+    } else if (!hx && hy) {
+      r0 = uavg2(load4(p), load4(p1));
+      r1 = uavg2(load4(p + 4), load4(p1 + 4));
     } else {
+      r0 = qavg4(load4(p), load4(p + 1), load4(p1), load4(p1 + 1));
+      r1 = qavg4(load4(p + 4), load4(p + 5), load4(p1 + 4), load4(p1 + 5));
+    }
+    s = __vsadu4(load4(crow), r0) + __vsadu4(load4(crow + 4), r1);
+  } else {
+    for (int x = xs; x < xs + 8; x++) {
       const int xa = clip_xy(x0 + x, 0, w - 1), ya = clip_xy(y0 + y, 0, h - 1);
       const int xb = clip_xy(x0 + x + 1, 0, w - 1), yb = clip_xy(y0 + y + 1, 0, h - 1);
-      a = ref[ya * stride + xa];
-      b = ref[ya * stride + xb];
-      c = ref[yb * stride + xa];
-      d = ref[yb * stride + xb];
+      const int a = ref[ya * stride + xa];
+      const int b = ref[ya * stride + xb];
+      const int c = ref[yb * stride + xa];
+      const int d = ref[yb * stride + xb];
+      int v;
+      if (hx && hy) v = (a + b + c + d + 2) >> 2;
+      else if (hx) v = (a + b + 1) >> 1;
+      else if (hy) v = (a + c + 1) >> 1;
+      else v = a;
+      const int cv = cur[y * 16 + x];
+      s += cv > v ? cv - v : v - cv;
     }
-    int v;
-    if (hx && hy) v = (a + b + c + d + 2) >> 2;
-    else if (hx) v = (a + b + 1) >> 1;
-    else if (hy) v = (a + c + 1) >> 1;
-    else v = a;
-    const int cv = cur[y * 16 + x];
-    s += cv > v ? cv - v : v - cv;
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
@@ -101,9 +134,7 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
   const int by = my * 16;
 
   __shared__ unsigned char sh_cur[256];
-  __shared__ int sh_sad[256];
-  __shared__ int sh_dx[256];
-  __shared__ int sh_dy[256];
+  __shared__ int sh_sad[256], sh_dx[256], sh_dy[256];
   __shared__ int sh_sad0;
 
   sh_cur[tid] = cur[(by + (tid >> 4)) * stride + bx + (tid & 15)];
@@ -139,9 +170,21 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
     __shared__ __align__(16) unsigned char sh_win[kWinPitch * kWin];
     __shared__ unsigned int sh_curw[64];
     const unsigned char *wsrc = ref + (by + min_dy) * stride + bx + min_dx;
-    for (int i = tid; i < win_h * kWinPitch; i += 256) {
-      const int r = i / kWinPitch, c = i - r * kWinPitch;
-      sh_win[i] = c < win_w ? wsrc[r * stride + c] : 0;
+    for (int r = tid; r < win_h; r += 256) {
+      const unsigned char *src = wsrc + r * stride;
+      unsigned char *dst = sh_win + r * kWinPitch;
+      int c = 0;
+      for (; c + 4 <= win_w; c += 4) {
+        const unsigned v = load4(src + c);
+        dst[c] = (unsigned char)v;
+        dst[c + 1] = (unsigned char)(v >> 8);
+        dst[c + 2] = (unsigned char)(v >> 16);
+        dst[c + 3] = (unsigned char)(v >> 24);
+      }
+      for (; c < win_w; c++)
+        dst[c] = src[c];
+      for (; c < kWinPitch; c++)
+        dst[c] = 0;
     }
     if (tid < 64) {
       const unsigned char *c = sh_cur + (tid >> 2) * 16 + (tid & 3) * 4;
@@ -198,7 +241,6 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
   sh_dx[tid] = bdx;
   sh_dy[tid] = bdy;
   __syncthreads();
-
   for (int n = 128; n > 0; n >>= 1) {
     if (tid < n) {
       const int o = tid + n;
@@ -303,14 +345,6 @@ __device__ int median3_dev(int a, int b, int c) {
   return b;
 }
 
-__device__ unsigned load4(const unsigned char *p) {
-  return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
-}
-
-__device__ unsigned uavg2(unsigned a, unsigned b) {
-  return (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7fu);
-}
-
 __device__ int sad_bytes(const unsigned char *c, const unsigned char *r, int rstride, int n, int hx,
                          int hy) {
   int s = 0;
@@ -330,10 +364,10 @@ __device__ int sad_bytes(const unsigned char *c, const unsigned char *r, int rst
       s += __vsadu4(load4(c + i), uavg2(load4(r + i), load4(r1 + i)));
     return s;
   }
-  for (int x = 0; x < n; x++) {
-    const int p = ((int)r[x] + r[x + 1] + r[x + rstride] + r[x + rstride + 1] + 2) >> 2;
-    const int d = (int)c[x] - p;
-    s += d < 0 ? -d : d;
+  for (int i = 0; i < n; i += 4) {
+    const unsigned char *rp = r + i;
+    const unsigned char *r1 = rp + rstride;
+    s += __vsadu4(load4(c + i), qavg4(load4(rp), load4(rp + 1), load4(r1), load4(r1 + 1)));
   }
   return s;
 }
@@ -730,20 +764,23 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
     const int uvx = x0 >> 1, uvy = y0 >> 1;
     const bool y_in = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
     if (y_in) {
-      for (int base = 0; base < 16; base += 2) {
-        const int y = base + tid / 16;
-        const int x = tid % 16;
+      for (int word = tid; word < 64; word += 32) {
+        const int y = word >> 2;
+        const int x = (word & 3) * 4;
         const unsigned char *p = ref_y + (y0 + y) * stride + x0 + x;
-        unsigned char v;
+        unsigned v;
         if (!hx && !hy)
-          v = p[0];
+          v = load4(p);
         else if (hx && !hy)
-          v = (unsigned char)((p[0] + p[1] + 1) >> 1);
+          v = uavg2(load4(p), load4(p + 1));
         else if (!hx && hy)
-          v = (unsigned char)((p[0] + p[stride] + 1) >> 1);
+          v = uavg2(load4(p), load4(p + stride));
         else
-          v = (unsigned char)((p[0] + p[1] + p[stride] + p[stride + 1] + 2) >> 2);
-        sPredY[y * 16 + x] = v;
+          v = qavg4(load4(p), load4(p + 1), load4(p + stride), load4(p + stride + 1));
+        sPredY[y * 16 + x] = (unsigned char)v;
+        sPredY[y * 16 + x + 1] = (unsigned char)(v >> 8);
+        sPredY[y * 16 + x + 2] = (unsigned char)(v >> 16);
+        sPredY[y * 16 + x + 3] = (unsigned char)(v >> 24);
       }
     } else if (tid < 16) {
       for (int y = 0; y < 16; y++)
@@ -752,21 +789,30 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
     }
     const bool c_in = uvx >= 0 && uvy >= 0 && uvx + 8 + uhx <= cw && uvy + 8 + uhy <= ch;
     if (c_in) {
-      for (int i = tid; i < 64; i += 32) {
-        const int y = i >> 3, x = i & 7;
+      for (int word = tid; word < 16; word += 32) {
+        const int y = word >> 1;
+        const int x = (word & 1) * 4;
         const unsigned char *pu = ref_u + (uvy + y) * cw + uvx + x;
         const unsigned char *pv = ref_v + (uvy + y) * cw + uvx + x;
-        auto samp = [&](const unsigned char *p) -> unsigned char {
+        auto samp4 = [&](const unsigned char *p) -> unsigned {
           if (!uhx && !uhy)
-            return p[0];
+            return load4(p);
           if (uhx && !uhy)
-            return (unsigned char)((p[0] + p[1] + 1) >> 1);
+            return uavg2(load4(p), load4(p + 1));
           if (!uhx && uhy)
-            return (unsigned char)((p[0] + p[cw] + 1) >> 1);
-          return (unsigned char)((p[0] + p[1] + p[cw] + p[cw + 1] + 2) >> 2);
+            return uavg2(load4(p), load4(p + cw));
+          return qavg4(load4(p), load4(p + 1), load4(p + cw), load4(p + cw + 1));
         };
-        sPredU[i] = samp(pu);
-        sPredV[i] = samp(pv);
+        const unsigned vu = samp4(pu), vv = samp4(pv);
+        const int i = y * 8 + x;
+        sPredU[i] = (unsigned char)vu;
+        sPredU[i + 1] = (unsigned char)(vu >> 8);
+        sPredU[i + 2] = (unsigned char)(vu >> 16);
+        sPredU[i + 3] = (unsigned char)(vu >> 24);
+        sPredV[i] = (unsigned char)vv;
+        sPredV[i + 1] = (unsigned char)(vv >> 8);
+        sPredV[i + 2] = (unsigned char)(vv >> 16);
+        sPredV[i + 3] = (unsigned char)(vv >> 24);
       }
     } else {
       for (int i = tid; i < 64; i += 32) {
@@ -776,11 +822,9 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
     }
     __syncthreads();
     if (k > 0 && mv && sad) {
-      int psad = 0;
-      for (int i = tid; i < 256; i += 32) {
-        const int d = (int)sCurY[i] - (int)sPredY[i];
-        psad += d < 0 ? -d : d;
-      }
+      const int i0 = tid * 8;
+      int psad = __vsadu4(load4(sCurY + i0), load4(sPredY + i0)) +
+                 __vsadu4(load4(sCurY + i0 + 4), load4(sPredY + i0 + 4));
       psad += __shfl_xor_sync(0xffffffff, psad, 16);
       psad += __shfl_xor_sync(0xffffffff, psad, 8);
       psad += __shfl_xor_sync(0xffffffff, psad, 4);

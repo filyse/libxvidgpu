@@ -14,6 +14,10 @@
 #include <mutex>
 #include <condition_variable>
 
+namespace xvidgpu {
+int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, xvidgpu_output *out);
+}
+
 #ifdef _WIN32
 #define XVID_FOPEN fopen
 #define XVID_POPEN _popen
@@ -253,8 +257,33 @@ FILE *popen_ffmpeg(const std::string &cmd) {
 
 /* gpu: NVDEC + scale_cuda (Video Decode in Task Manager). cpu: libavcodec + lanczos.
  * fps_n==0: do not pass -r, keep the source frame rate. */
+bool probe_stream(const char *path, unsigned *w, unsigned *h, unsigned *fps_n, unsigned *fps_d) {
+  std::string cmd = quote_cmd(find_tool("ffprobe")) +
+      " -v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate -of csv=p=0 " +
+      quote_cmd(path);
+#ifdef _WIN32
+  cmd = "\"" + cmd + "\"";
+#endif
+  FILE *fp = XVID_POPEN(cmd.c_str(), "r");
+  if (!fp)
+    return false;
+  char buf[128] = {};
+  const bool got = std::fgets(buf, sizeof(buf), fp) != nullptr;
+  XVID_PCLOSE(fp);
+  if (!got)
+    return false;
+  unsigned ww = 0, hh = 0, fn = 0, fd = 1;
+  if (std::sscanf(buf, "%u,%u,%u/%u", &ww, &hh, &fn, &fd) < 3 || ww < 16 || hh < 16 || !fn)
+    return false;
+  *w = ww;
+  *h = hh;
+  *fps_n = fn;
+  *fps_d = fd ? fd : 1;
+  return true;
+}
+
 FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
-                      unsigned fps_n, unsigned fps_d, bool gpu) {
+                      unsigned fps_n, unsigned fps_d, bool gpu, bool raw_out) {
   std::string vf;
   std::string hw;
     if (gpu) {
@@ -280,7 +309,7 @@ FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
       " -hide_banner -loglevel error -nostdin" + hw + " -i " + quote_cmd(path) +
       " -an -vf \"" + vf + "\"" +
       " -pix_fmt yuv420p" + rate +
-      " -f yuv4mpegpipe pipe:1";
+      (raw_out ? " -f rawvideo pipe:1" : " -f yuv4mpegpipe pipe:1");
   return popen_ffmpeg(cmd);
 }
 
@@ -474,10 +503,29 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     const bool want_nvdec = std::getenv("XVIDGPU_CPU_DECODE") == nullptr;
     pipe_in = true;
     unsigned w = 0, h = 0, fn = 25, fd = 1;
+    bool raw = false;
+    if ((p.width == 0 || (p.width % 16) == 0) && (p.height == 0 || (p.height % 16) == 0) &&
+        probe_stream(job->input_path, &w, &h, &fn, &fd) && (w % 16) == 0 && (h % 16) == 0 &&
+        (p.width == 0 || p.width == w) && (p.height == 0 || p.height == h)) {
+      in = open_ffmpeg_y4m(job->input_path, w, h, 0, 0, want_nvdec, true);
+      if (in) {
+        raw = true;
+        p.width = w;
+        p.height = h;
+        p.fps_num = fn;
+        p.fps_den = fd ? fd : 1;
+        y4m = false;
+        emit_log(job, want_nvdec ? "decode: NVDEC + scale_cuda, raw I420 pipe"
+                                 : "decode: CPU ffmpeg, raw I420 pipe");
+      }
+    }
     bool nvdec = false;
+    if (raw) {
+      /* size and rate already came from the probe */
+    } else {
     if (want_nvdec) {
       in = open_ffmpeg_y4m(job->input_path, p.width, p.height,
-                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, true);
+                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, true, false);
       if (in && parse_y4m_header(in, &w, &h, &fn, &fd) == 0)
         nvdec = true;
       else
@@ -485,7 +533,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     }
     if (!nvdec) {
       in = open_ffmpeg_y4m(job->input_path, p.width, p.height,
-                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, false);
+                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, false, false);
       if (!in) {
         emit_log(job, "ffmpeg not found or failed to start. Need Y4M/YUV or ffmpeg in PATH.");
         return -12;
@@ -504,6 +552,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     p.fps_num = fn;
     p.fps_den = fd ? fd : 1;
     y4m = true;
+    }
   }
 
   snap_ntsc_rate(&p.fps_num, &p.fps_den);
@@ -681,15 +730,8 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       break;
     }
 
-    xvidgpu_frame fr = {};
-    fr.y = yuv.data();
-    fr.u = yuv.data() + ysz;
-    fr.v = yuv.data() + ysz + uvsz;
-    fr.stride_y = (int)p.width;
-    fr.stride_u = (int)(p.width / 2);
-    fr.stride_v = (int)(p.width / 2);
     xvidgpu_output chunk = {};
-    if (xvidgpu_encode(enc, &fr, &chunk) != 0) {
+    if (xvidgpu::encode_exchange(enc, yuv, &chunk) != 0) {
       stop_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();

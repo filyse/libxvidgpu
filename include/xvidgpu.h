@@ -72,7 +72,7 @@ XVIDGPU_API int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame,
  */
 XVIDGPU_API int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out);
 
-/** Library version string, e.g. "0.13.0". */
+/** Library version string, e.g. "0.14.0". */
 XVIDGPU_API const char *xvidgpu_version(void);
 
 /**

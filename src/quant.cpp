@@ -2,6 +2,7 @@
 #include "mpeg4_syntax.hpp"
 #include <algorithm>
 #include <cmath>
+#include <emmintrin.h>
 
 namespace xvidgpu {
 
@@ -42,6 +43,14 @@ void quantize_intra_h263(float *block, int qscale, int dc_scale) {
 void quantize_inter_h263(float *block, int qscale, float deadzone) {
   qscale = clamp_qscale(qscale);
   const float inv = 1.f / (float)(qscale * 2);
+  if (deadzone == 0.f) {
+    const __m128 invv = _mm_set1_ps(inv);
+    for (int i = 0; i < 64; i += 4) {
+      const __m128 q = _mm_mul_ps(_mm_loadu_ps(block + i), invv);
+      _mm_storeu_ps(block + i, _mm_cvtepi32_ps(_mm_cvttps_epi32(q)));
+    }
+    return;
+  }
   const float dz = deadzone * (float)qscale;
   for (int i = 0; i < 64; i++) {
     const float c = block[i];
