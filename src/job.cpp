@@ -255,7 +255,9 @@ FILE *popen_ffmpeg(const std::string &cmd) {
   return fp;
 }
 
-/* gpu: NVDEC + scale_cuda (Video Decode in Task Manager). cpu: libavcodec + lanczos.
+/* gpu: NVDEC + scale_cuda bilinear. cpu: libavcodec bicubic.
+ * scale_cuda bicubic/lanczos are a fixed 4x4 tap: shrinking 1080p aliases into stairs.
+ * bilinear widens a little with the ratio and sits next to swscale bicubic, a bit sharper.
  * fps_n==0: do not pass -r, keep the source frame rate. */
 FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
                       unsigned fps_n, unsigned fps_d, bool gpu) {
@@ -265,12 +267,12 @@ FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
     hw = " -hwaccel cuda -hwaccel_output_format cuda";
     if (w >= 16 && h >= 16)
       vf = "scale_cuda=w=" + std::to_string(w) + ":h=" + std::to_string(h) +
-           ":interp_algo=lanczos:format=yuv420p,hwdownload,format=yuv420p,setsar=1";
+           ":interp_algo=bilinear:format=yuv420p,hwdownload,format=yuv420p,setsar=1";
     else
-      vf = "scale_cuda=w=trunc(iw/16)*16:h=trunc(ih/16)*16:interp_algo=lanczos:format=yuv420p,"
+      vf = "scale_cuda=w=trunc(iw/16)*16:h=trunc(ih/16)*16:interp_algo=bilinear:format=yuv420p,"
            "hwdownload,format=yuv420p,setsar=1";
   } else if (w >= 16 && h >= 16) {
-    vf = "scale=" + std::to_string(w) + ":" + std::to_string(h) + ":flags=lanczos,setsar=1";
+    vf = "scale=" + std::to_string(w) + ":" + std::to_string(h) + ":flags=bicubic,setsar=1";
   } else {
     vf = "scale=trunc(iw/16)*16:trunc(ih/16)*16,setsar=1";
   }
@@ -499,9 +501,9 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
         close_in();
         return -4;
       }
-      emit_log(job, "decode: CPU ffmpeg (libavcodec + lanczos)");
+      emit_log(job, "decode: CPU ffmpeg (libavcodec + bicubic)");
     } else {
-      emit_log(job, "decode: NVDEC + scale_cuda (Video Decode), encode stays CUDA ME not NVENC");
+      emit_log(job, "decode: NVDEC + scale_cuda bilinear (Video Decode), encode stays CUDA ME not NVENC");
     }
     p.width = w;
     p.height = h;

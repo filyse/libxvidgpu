@@ -97,6 +97,7 @@ struct PendingPic {
 
 struct BCand {
   int dir0 = 0, dir = 0, ddx = 0, ddy = 0, bi = 0, bfx = 0, bfy = 0, bbx = 0, bby = 0;
+  int ink = 0;
 };
 
 struct ReadyVop {
@@ -236,6 +237,8 @@ struct EncoderImpl {
   bool me_check = false;
   std::vector<int> me_check_mv, me_check_sad;
   /* Both the new reference and the previous one are still on the device. */
+  bool plate = false;
+  bool card_q2 = false;
   bool host_recon_pending = false;
   bool dual_ref = false;
 
@@ -564,6 +567,88 @@ static int sad8_buf(const unsigned char *cur, int stride, int bx, int by, const 
     acc = _mm_add_epi64(acc, _mm_sad_epu8(pa, pb));
   }
   return _mm_cvtsi128_si32(acc) + _mm_cvtsi128_si32(_mm_srli_si128(acc, 8));
+}
+
+/* Mostly one flat colour, with a thin stroke. Titles and logos, not a photograph. */
+static bool letter_block(const unsigned char *y, int stride, int x, int y0) {
+  int mn = 255, mx = 0;
+  for (int r = 0; r < 16; r++) {
+    const unsigned char *p = y + (y0 + r) * stride + x;
+    for (int c = 0; c < 16; c++) {
+      const int v = p[c];
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+  }
+  if (mx - mn < 32)
+    return false;
+  int near = 0;
+  for (int r = 0; r < 16; r++) {
+    const unsigned char *p = y + (y0 + r) * stride + x;
+    for (int c = 0; c < 16; c++) {
+      const int v = p[c];
+      if (v - mn <= 24 || mx - v <= 24)
+        near++;
+    }
+  }
+  return near >= 192;
+}
+
+/* Black plate with some edges: end credits, a title card. Not a night scene full of detail.
+ * Rows are stepped: a full scan was visible at 1000 fps. Dense type is allowed. */
+static bool graphics_plate(const unsigned char *y, int w, int h) {
+  int dark = 0, edges = 0, n = 0;
+  const int total = ((h + 3) / 4) * (w / 2);
+  for (int row = 0; row < h; row += 4) {
+    const unsigned char *r = y + row * w;
+    for (int x = 0; x + 1 < w; x += 2) {
+      const int p = r[x];
+      int d = p - r[x + 1];
+      if (d < 0)
+        d = -d;
+      if (row + 1 < h) {
+        int dv = p - y[(row + 1) * w + x];
+        if (dv < 0)
+          dv = -dv;
+        if (dv > d)
+          d = dv;
+      }
+      if (p < 28)
+        dark++;
+      if (d >= 40)
+        edges++;
+      n++;
+    }
+    if ((row & 28) == 28) {
+      const int left = total - n;
+      if (left > 0 && (dark + left) * 5 < total * 4)
+        return false;
+    }
+  }
+  return n > 0 && dark * 5 >= n * 4 && edges >= 16;
+}
+
+/* A new title card: the frame is a plate and the strokes do not match the previous picture. */
+static bool card_changed(const unsigned char *cur, const unsigned char *ref, int w, int h) {
+  if (!cur || !graphics_plate(cur, w, h))
+    return false;
+  if (!ref)
+    return true;
+  int n = 0;
+  int sum = 0;
+  for (int my = 0; my < h / 16; my++) {
+    for (int mx = 0; mx < w / 16; mx++) {
+      const int x = mx * 16, y = my * 16;
+      if (!letter_block(cur, w, x, y))
+        continue;
+      const int s = sad16(cur, ref, w, x, y, x, y);
+      if (s < 128)
+        continue;
+      sum += s;
+      n++;
+    }
+  }
+  return n >= 8 && sum / n >= 400;
 }
 
 static int sad16_mean(const unsigned char *p, int stride, int x, int y) {
@@ -1052,8 +1137,12 @@ static void encode_i_vop_rc(xvidgpu_encoder *enc, EncoderImpl *impl) {
   const size_t start_bits = m.bytes ? (m.bytes - 1) * 8 + m.bit_pos : 0;
   emit_vop_header(impl);
   encode_i_vop(enc, impl);
-  const int q2 = impl->rc.q_for_intra_probe((unsigned)(impl->bs.bits_written() - start_bits),
-                                            impl->qscale);
+  int q2 = impl->rc.q_for_intra_probe((unsigned)(impl->bs.bits_written() - start_bits),
+                                     impl->qscale);
+  if (impl->card_q2)
+    q2 = 2;
+  else if (impl->plate)
+    q2 = std::clamp(q2, 2, 4);
   if (std::abs(q2 - impl->qscale) >= 2) {
     impl->bs.rewind(m);
     impl->qscale = q2;
@@ -1668,7 +1757,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   const bool no_intra_p = impl->env_no_intra_p;
   /* High q used to make skip/no-intra almost certain (48*31=1488). Cap both. */
   const int skip_sad = std::min(24 * impl->qscale, 320);
-  const int intra_margin = std::max(256, 16 * impl->qscale);
+  const int intra_margin = impl->plate ? 64 : std::max(256, 16 * impl->qscale);
   impl->stat_skip = impl->stat_intra = impl->stat_inter = 0;
   impl->stat_sad = impl->stat_absmv = 0;
 
@@ -1760,11 +1849,12 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
           for (int k = 0; k < kCand; k++)
             c[k].bits = -1;
           const int s = sad[mvi];
-          if (!no_intra_p && s > 256) {
-            const int mx = mvi % mb_w, my = mvi / mb_w;
+          const int mx = mvi % mb_w, my = mvi / mb_w;
+          const bool text = impl->plate && letter_block(impl->pic_y, w, mx * 16, my * 16);
+          if (!no_intra_p && s > (impl->plate ? 64 : 256)) {
             const int mean = sad16_mean(impl->pic_y, w, mx * 16, my * 16);
             impl->mean_sad[mvi] = mean;
-            if (s * 4 > mean * 3)
+            if (text || s * 4 > mean * 3)
               eval_intra_cand(impl, mx, my, &c[kIntra], iblk + (size_t)mvi * 384, lv[mvi]);
           } else {
             impl->mean_sad[mvi] = 0;
@@ -1837,7 +1927,9 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
               gdy[(size_t)mvi * 3 + 2] = pfy;
             }
           }
-          if (!no_intra_p && s > 256 && s * 4 > impl->mean_sad[mvi] * 3)
+          const bool text = impl->plate && letter_block(impl->pic_y, w, mx * 16, my * 16);
+          if (!no_intra_p && s > (impl->plate ? 64 : 256) &&
+              (text || s * 4 > impl->mean_sad[mvi] * 3))
             c[kIntra].bits = -2;
           auto coef = [&](int k) { return (int (*)[64])(rcoef + ((size_t)mvi * 3 + k) * 384); };
           for (int k = 0; k < 3; k++) {
@@ -2029,7 +2121,10 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
         dy = 0;
       }
 
-      const bool early_skip = force_skip || (dx == 0 && dy == 0 && inter_sad < skip_sad);
+      const bool early_skip = force_skip ||
+          (dx == 0 && dy == 0 && inter_sad < skip_sad &&
+           !(impl->plate && letter_block(impl->pic_y, w, (mvi % (int)impl->mb_w) * 16,
+                                         (mvi / (int)impl->mb_w) * 16)));
       bool as_intra = false;
       if (!early_skip && !no_intra_p && inter_sad > intra_margin)
         as_intra = inter_sad > impl->mean_sad[mvi] + intra_margin;
@@ -2594,11 +2689,15 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
       c.ddx = c.ddy = 0;
       c.bfx = mvf[mvi * 2]; c.bfy = mvf[mvi * 2 + 1];
       c.bbx = mvb[mvi * 2]; c.bby = mvb[mvi * 2 + 1];
-      /* A direct match under the skip threshold is coded as not-coded, whatever the other modes cost. */
+      c.ink = 0;
+      /* A flat match under the skip threshold is not coded. A letter on a flat plate is. */
       if (c.dir0 < skip_sad) {
-        c.dir = c.dir0;
-        c.bi = c.dir0;
-        continue;
+        c.ink = letter_block(impl->pic_y, w, mx * 16, my * 16) ? 1 : 0;
+        if (!c.ink) {
+          c.dir = c.dir0;
+          c.bi = c.dir0;
+          continue;
+        }
       }
       c.dir = c.dir0 + ((lambda * 2) >> 3);
       for (int step = 0; step < 4; step++) {
@@ -2674,7 +2773,7 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
       if (cost_f < best) { best = cost_f; mode = B_FWD; }
       if (cost_b < best) { best = cost_b; mode = B_BWD; }
       if (cost_bi < best) { best = cost_bi; mode = B_BI; }
-      if (c.dir0 < skip_sad)
+      if (c.dir0 < skip_sad && !c.ink)
         mode = B_SKIP;
 
       impl->stat_sad += best;
@@ -2852,6 +2951,23 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
   });
 }
 
+static void apply_plate_q(EncoderImpl *impl, bool b_vop) {
+  if (impl->card_q2 && !b_vop) {
+    impl->plate = true;
+    impl->qscale = 2;
+    return;
+  }
+  impl->plate = impl->pic_y && graphics_plate(impl->pic_y, (int)impl->width, (int)impl->height);
+  if (!impl->plate)
+    return;
+  if (!b_vop) {
+    impl->qscale = std::clamp(impl->qscale, 2, 4);
+    return;
+  }
+  const int cap = std::min(31, std::clamp(impl->rc.q, 2, 4) + 1);
+  impl->qscale = std::min(std::max(impl->qscale, 2), cap);
+}
+
 static void encode_anchor_now(xvidgpu_encoder *enc, EncoderImpl *impl, const PendingPic &pic,
                               bool intra) {
   bind_pending_pic(impl, pic);
@@ -2873,6 +2989,7 @@ static void encode_anchor_now(xvidgpu_encoder *enc, EncoderImpl *impl, const Pen
     enc->vol_written = true;
   }
   impl->qscale = intra ? impl->rc.q_for_intra() : impl->rc.q;
+  apply_plate_q(impl, false);
   impl->stat_skip = impl->stat_intra = impl->stat_inter = 0;
   impl->stat_sad = impl->stat_absmv = 0;
   if (intra)
@@ -2885,6 +3002,7 @@ static void encode_anchor_now(xvidgpu_encoder *enc, EncoderImpl *impl, const Pen
   } else {
     encode_p_vop(enc, impl);
   }
+  impl->card_q2 = false;
   if (intra)
     clear_coloc(impl);
   finish_to_ready(enc, impl, intra ? 1 : 0, intra ? "I" : "P");
@@ -2895,6 +3013,7 @@ static void encode_b_now(xvidgpu_encoder *enc, EncoderImpl *impl, const PendingP
   bind_pending_pic(impl, pic);
   impl->bs.reset();
   impl->qscale = impl->rc.q_for_b();
+  apply_plate_q(impl, true);
   impl->stat_skip = impl->stat_intra = impl->stat_inter = 0;
   impl->stat_sad = impl->stat_absmv = 0;
   write_vop_time(enc, impl, pic.display, 2);
@@ -2912,6 +3031,10 @@ static void produce_group(xvidgpu_encoder *enc, EncoderImpl *impl, bool flushing
 
   if (!impl->have_ref || want_i_display(impl, impl->pending[0].display) ||
       is_scene_cut(impl, 0)) {
+    if (impl->have_ref && !impl->rec_y.empty() &&
+        card_changed(impl->pending[0].y(), impl->rec_y.data(),
+                     (int)impl->width, (int)impl->height))
+      impl->card_q2 = true;
     encode_anchor_now(enc, impl, impl->pending[0], true);
     impl->pic_free.push_back(std::move(impl->pending[0]));
     impl->pending.erase(impl->pending.begin());
@@ -2941,6 +3064,25 @@ static void produce_group(xvidgpu_encoder *enc, EncoderImpl *impl, bool flushing
     if (impl->pending[(size_t)i].motion >= impl->b_motion_thresh) {
       n_b = i;
       anchor_cut = false;
+      break;
+    }
+  }
+
+  impl->card_q2 = false;
+  if (impl->have_ref && !impl->rec_y.empty()) {
+    const int pw = (int)impl->width, ph = (int)impl->height;
+    const unsigned char *pref = impl->rec_y.data();
+    for (int i = 0; i <= n_b; i++) {
+      if (!card_changed(impl->pending[(size_t)i].y(), pref, pw, ph))
+        continue;
+      if (i == 0) {
+        n_b = 0;
+        anchor_cut = true;
+        impl->card_q2 = true;
+      } else {
+        n_b = i - 1;
+        anchor_cut = false;
+      }
       break;
     }
   }
@@ -3263,6 +3405,11 @@ static int encode_frame(xvidgpu_encoder *enc, const xvidgpu_frame *frame, xvidgp
     if (cut_sad > 8000)
       intra = true;
   }
+  if (!intra && impl->have_ref &&
+      card_changed(impl->pic_y, impl->rec_y.data(), (int)w, (int)h)) {
+    intra = true;
+    impl->card_q2 = true;
+  }
   if (intra && impl->me_launched) {
     impl->gpu->finish_estimate_motion(impl->mv_scratch.data(), impl->sad_scratch.data());
     impl->me_launched = false;
@@ -3271,6 +3418,7 @@ static int encode_frame(xvidgpu_encoder *enc, const xvidgpu_frame *frame, xvidgp
   if (intra)
     impl->drop_preload();
   impl->qscale = intra ? impl->rc.q_for_intra() : impl->rc.q;
+  apply_plate_q(impl, false);
   impl->stat_skip = impl->stat_intra = impl->stat_inter = 0;
   impl->stat_sad = impl->stat_absmv = 0;
   if (intra)
@@ -3285,6 +3433,7 @@ static int encode_frame(xvidgpu_encoder *enc, const xvidgpu_frame *frame, xvidgp
   } else {
     encode_p_vop(enc, impl);
   }
+  impl->card_q2 = false;
 
   finish_frame(enc, impl, out, intra ? 1 : 0);
   if (const char *dump = std::getenv("XVIDGPU_DUMP_RECON")) {
@@ -3426,7 +3575,7 @@ int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out) {
 }
 
 const char *xvidgpu_version(void) {
-  return "0.15.0";
+  return "0.15.3";
 }
 
 const char *xvidgpu_backend_name(void) {

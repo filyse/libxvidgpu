@@ -1,4 +1,4 @@
-xvidgpu 0.15.0 — portable (Windows x64)
+xvidgpu 0.15.3 — portable (Windows x64)
 
 Что внутри
   xvidgpuGUI.exe   окно: вход, AVI, прогресс

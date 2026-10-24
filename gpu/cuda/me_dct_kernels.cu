@@ -143,15 +143,58 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
   if (tid == 0)
     sh_sad0 = sad16_shared(sh_cur, ref, stride, bx, by);
   __syncthreads();
+  /* The pole test runs only when the block would have been forced to MV 0. A moving
+   * block never enters, so the extra syncs stay off the common path. */
   if (sh_sad0 <= skip_sad) {
-    if (tid == 0) {
-      const int idx = my * mb_w + mx;
-      mv_out[idx * 2] = 0;
-      mv_out[idx * 2 + 1] = 0;
-      if (sad_out)
-        sad_out[idx] = sh_sad0;
+    int pix = sh_cur[tid];
+    int lo = pix, hi = pix;
+    for (int off = 16; off > 0; off >>= 1) {
+      lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, off));
+      hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, off));
     }
-    return;
+    __shared__ int wlo[8];
+    __shared__ int whi[8];
+    __shared__ int sh_span, sh_poles;
+    if ((tid & 31) == 0) {
+      wlo[tid >> 5] = lo;
+      whi[tid >> 5] = hi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int a = wlo[0], b = whi[0];
+      for (int k = 1; k < 8; k++) {
+        a = min(a, wlo[k]);
+        b = max(b, whi[k]);
+      }
+      sh_span = b - a;
+      sh_poles = a;
+      wlo[0] = b;
+    }
+    __syncthreads();
+    const int span = sh_span;
+    const int plo = sh_poles, phi = wlo[0];
+    const bool pole = span >= 32 && ((pix - plo) <= 24 || (phi - pix) <= 24);
+    int pc = __popc(__ballot_sync(0xffffffffu, pole));
+    if ((tid & 31) == 0)
+      whi[tid >> 5] = pc;
+    __syncthreads();
+    if (tid == 0) {
+      int s = 0;
+      for (int k = 0; k < 8; k++)
+        s += whi[k];
+      sh_poles = s;
+    }
+    __syncthreads();
+    if (!(span >= 32 && sh_poles >= 192)) {
+      if (tid == 0) {
+        const int idx = my * mb_w + mx;
+        mv_out[idx * 2] = 0;
+        mv_out[idx * 2 + 1] = 0;
+        if (sad_out)
+          sad_out[idx] = sh_sad0;
+      }
+      return;
+    }
   }
 
   const int min_dx = (-bx > -range) ? -bx : -range;
