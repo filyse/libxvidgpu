@@ -614,7 +614,7 @@ static void me_cpu(const unsigned char *cur, const unsigned char *ref,
   /* nthreads > 1: rows run in parallel, so a row starts from a zero predictor instead of the
    * row above. */
   const bool row_par = nthreads > 1;
-  parallel_static(nthreads, mb_h, [&](int ra, int rb) {
+  parallel_range(nthreads, mb_h, [&](int ra, int rb) {
   for (int my = ra; my < rb; my++) {
     for (int mx = 0; mx < mb_w; mx++) {
       const int bx = mx * 16, by = my * 16;
@@ -1262,7 +1262,7 @@ static void me_refine_chroma(EncoderImpl *impl, const unsigned char *ry, const u
   std::memcpy(impl->mv_field.data(), mv, (size_t)num_mb * 2 * sizeof(int));
   const int *field = impl->mv_field.data();
   const int lambda = impl->mv_lambda * impl->qscale;
-  parallel_static(impl->nthreads, num_mb, [&](int a, int b) {
+  parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
     for (int mvi = a; mvi < b; mvi++) {
       const int mx = mvi % mb_w, my = mvi / mb_w;
       const int bx = mx * 16, by = my * 16;
@@ -3099,10 +3099,12 @@ int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, xvidg
   pic.buf.swap(yuv);
   if (yuv.size() != framesz)
     yuv.resize(framesz);
-  ProfScope ps(kProfIngest);
-  ps.lap(kProfMotion);
-  pic.use_preload = false;
-  pic.motion = motion_score(impl, pic.y(), (int)w, (int)h);
+  {
+    ProfScope ps(kProfIngest);
+    ps.lap(kProfMotion);
+    pic.use_preload = false;
+    pic.motion = motion_score(impl, pic.y(), (int)w, (int)h);
+  }
   if (impl->env_stats)
     std::fprintf(stderr, "motion f%u %d\n", pic.display, pic.motion);
   impl->pending.push_back(std::move(pic));
@@ -3375,7 +3377,7 @@ int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out) {
 }
 
 const char *xvidgpu_version(void) {
-  return "0.14.0";
+  return "0.14.1";
 }
 
 const char *xvidgpu_backend_name(void) {
