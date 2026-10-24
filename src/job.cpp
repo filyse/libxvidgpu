@@ -257,14 +257,14 @@ FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
                       unsigned fps_n, unsigned fps_d, bool gpu) {
   std::string vf;
   std::string hw;
-  if (gpu) {
+    if (gpu) {
     hw = " -hwaccel cuda -hwaccel_output_format cuda";
     if (w >= 16 && h >= 16)
       vf = "scale_cuda=w=" + std::to_string(w) + ":h=" + std::to_string(h) +
-           ":interp_algo=lanczos,hwdownload,format=nv12,setsar=1";
+           ":interp_algo=lanczos:format=yuv420p,hwdownload,format=yuv420p,setsar=1";
     else
-      vf = "scale_cuda=w=trunc(iw/16)*16:h=trunc(ih/16)*16:interp_algo=lanczos,"
-           "hwdownload,format=nv12,setsar=1";
+      vf = "scale_cuda=w=trunc(iw/16)*16:h=trunc(ih/16)*16:interp_algo=lanczos:format=yuv420p,"
+           "hwdownload,format=yuv420p,setsar=1";
   } else if (w >= 16 && h >= 16) {
     vf = "scale=" + std::to_string(w) + ":" + std::to_string(h) + ":flags=lanczos,setsar=1";
   } else {
@@ -599,71 +599,75 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return -7;
   }
 
-  struct Prefetch {
+  struct Ahead {
     std::mutex mu;
     std::condition_variable cv;
-    unsigned char *dst = nullptr;
-    int result = 1;
-    bool req = false;
-    bool ready = false;
+    std::vector<unsigned char> slot[4];
+    int n = 0;
+    int r = 0;
+    int w = 0;
     bool quit = false;
-    bool pending = false;
-  } pf;
+    bool eof = false;
+    int eof_rd = 1;
+  } ahead;
+  for (auto &s : ahead.slot)
+    s.resize(framesz);
   std::thread pre([&] {
     for (;;) {
-      unsigned char *dst = nullptr;
+      int idx = 0;
       {
-        std::unique_lock<std::mutex> lk(pf.mu);
-        pf.cv.wait(lk, [&] { return pf.req || pf.quit; });
-        if (pf.quit && !pf.req)
+        std::unique_lock<std::mutex> lk(ahead.mu);
+        ahead.cv.wait(lk, [&] { return ahead.quit || ahead.n < 4; });
+        if (ahead.quit)
           return;
-        dst = pf.dst;
-        pf.req = false;
+        idx = ahead.w;
       }
-      const int r = read_into(dst);
-      if (r == 0) {
+      const int rd = read_into(ahead.slot[idx].data());
+      std::lock_guard<std::mutex> lk(ahead.mu);
+      if (rd != 0) {
+        ahead.eof = true;
+        ahead.eof_rd = rd;
+        ahead.cv.notify_all();
+        return;
+      }
+      if (rd == 0) {
         xvidgpu_frame hf = {};
-        hf.y = dst;
-        hf.u = dst + ysz;
+        hf.y = ahead.slot[idx].data();
+        hf.u = hf.y + ysz;
         hf.v = hf.u + uvsz;
         hf.stride_y = (int)p.width;
         hf.stride_u = (int)(p.width / 2);
         hf.stride_v = hf.stride_u;
         xvidgpu_hint_next_frame(enc, &hf);
       }
-      {
-        std::lock_guard<std::mutex> lk(pf.mu);
-        pf.result = r;
-        pf.ready = true;
-      }
-      pf.cv.notify_all();
+      ahead.w = (ahead.w + 1) % 4;
+      ahead.n++;
+      ahead.cv.notify_all();
     }
   });
   int pre_rd = 1;
-  auto start_pre = [&]() {
-    std::lock_guard<std::mutex> lk(pf.mu);
-    pf.dst = yuv_next.data();
-    pf.ready = false;
-    pf.req = true;
-    pf.pending = true;
-    pf.cv.notify_all();
-  };
-  auto join_pre = [&]() {
-    std::unique_lock<std::mutex> lk(pf.mu);
-    if (!pf.pending)
-      return;
-    pf.cv.wait(lk, [&] { return pf.ready; });
-    pre_rd = pf.result;
-    pf.pending = false;
-    pf.ready = false;
+  auto take_next = [&]() -> bool {
+    std::unique_lock<std::mutex> lk(ahead.mu);
+    ahead.cv.wait(lk, [&] { return ahead.n > 0 || ahead.eof || ahead.quit; });
+    if (ahead.n == 0) {
+      pre_rd = ahead.eof_rd;
+      return false;
+    }
+    const int idx = ahead.r;
+    ahead.r = (ahead.r + 1) % 4;
+    ahead.n--;
+    yuv.swap(ahead.slot[idx]);
+    lk.unlock();
+    pre_rd = 0;
+    ahead.cv.notify_all();
+    return true;
   };
   auto stop_pre = [&]() {
-    join_pre();
     {
-      std::lock_guard<std::mutex> lk(pf.mu);
-      pf.quit = true;
+      std::lock_guard<std::mutex> lk(ahead.mu);
+      ahead.quit = true;
     }
-    pf.cv.notify_all();
+    ahead.cv.notify_all();
     if (pre.joinable())
       pre.join();
   };
@@ -676,8 +680,6 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       stopped = true;
       break;
     }
-    if (!(total && encoded + 1 >= total))
-      start_pre();
 
     xvidgpu_frame fr = {};
     fr.y = yuv.data();
@@ -734,16 +736,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       emit_log(job, line);
     }
 
-    if (total && encoded >= total) {
-      join_pre();
+    if (total && encoded >= total)
       break;
-    }
-    join_pre();
-    yuv.swap(yuv_next);
-    rd = pre_rd;
-    if (rd > 0)
+    if (!take_next())
       break;
-    if (rd < 0) {
+    if (pre_rd < 0) {
       stop_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();
