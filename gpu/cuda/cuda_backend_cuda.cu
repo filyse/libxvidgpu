@@ -244,21 +244,20 @@ public:
                     const short *intra_coef, const int *intra_mb, int n_intra, int nmb, int w, int h,
                     int q) override {
     if (!kind || !mv || !cbp || nmb <= 0 || n_intra < 0 || q < 1 || !ref_ready_ || !chroma_ready_ ||
-        !d_next_y_ || !d_kind_ || !h_kind_ || !d_lev_out_ || !d_rcoef_ || nmb > (int)mb_count_ ||
+        !d_next_y_ || !d_kind_ || !h_kind_ || !d_lev_out_ || !h_ridx_ || nmb > (int)mb_count_ ||
         nmb > (int)rd_nmb_ || (n_intra > 0 && (!intra_coef || !intra_mb || !d_rintra_)))
-      return false;
-    if (cudaMemcpyAsync(d_rcoef_, d_lev_out_, (size_t)nmb * 384 * sizeof(short),
-                        cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
       return false;
     if (n_intra > 0) {
       std::memcpy(h_rcoef_, intra_coef, (size_t)n_intra * 384 * sizeof(short));
-      std::memcpy(h_ridx_, intra_mb, (size_t)n_intra * sizeof(int));
+      for (int i = 0; i < nmb; i++)
+        h_ridx_[i] = -1;
+      for (int i = 0; i < n_intra; i++)
+        h_ridx_[intra_mb[i]] = i;
       if (cudaMemcpyAsync(d_rintra_, h_rcoef_, (size_t)n_intra * 384 * sizeof(short),
                           cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
-          cudaMemcpyAsync(d_ridx_, h_ridx_, (size_t)n_intra * sizeof(int), cudaMemcpyHostToDevice,
+          cudaMemcpyAsync(d_ridx_, h_ridx_, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
                           stream_) != cudaSuccess)
         return false;
-      cuda::launch_splat_intra(d_rcoef_, d_ridx_, d_rintra_, n_intra, stream_);
     }
     std::memcpy(h_kind_, kind, (size_t)nmb);
     std::memcpy(h_rmv_, mv, (size_t)nmb * 2 * sizeof(int));
@@ -271,7 +270,8 @@ public:
                         stream_) != cudaSuccess)
       return false;
     cuda::launch_recon(d_ref_, d_ref_u_, d_ref_v_, d_next_y_, d_next_u_, d_next_v_, d_kind_, d_rmv_,
-                       d_rcbp_, d_rcoef_, nmb, q, w, h, stream_);
+                       d_rcbp_, d_lev_out_, n_intra > 0 ? d_rintra_ : nullptr,
+                       n_intra > 0 ? d_ridx_ : nullptr, nmb, q, w, h, stream_);
     if (recon_ev_)
       cudaEventRecord(recon_ev_, stream_);
     const size_t ysz = (size_t)w * (size_t)h, csz = ysz / 4;

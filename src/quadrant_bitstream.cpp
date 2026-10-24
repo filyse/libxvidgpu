@@ -65,6 +65,21 @@ void BitstreamWriter::put_sbits(int n, int value) {
 void BitstreamWriter::append(const BitstreamWriter &o) {
   if (o.buf_.empty())
     return;
+  const bool aligned = buf_.empty() || bit_pos_ == 8;
+  if (aligned) {
+    const unsigned char *p = o.buf_.data();
+    const size_t full = o.buf_.size() - 1;
+    buf_.insert(buf_.end(), p, p + full);
+    const int tail = o.bit_pos_ == 0 ? 8 : (int)o.bit_pos_;
+    if (tail == 8) {
+      buf_.push_back(p[full]);
+      bit_pos_ = 8;
+    } else {
+      buf_.push_back((unsigned char)((p[full] >> (8 - tail)) << (8 - tail)));
+      bit_pos_ = (size_t)tail;
+    }
+    return;
+  }
   const unsigned char *p = o.buf_.data();
   const size_t full = o.buf_.size() - 1;
   size_t i = 0;

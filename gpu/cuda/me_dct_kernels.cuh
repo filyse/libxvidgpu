@@ -48,11 +48,13 @@ void launch_rd_gather_levels(const short *levels, const int *which, int nmb, int
 /** Write n compact intra blocks (384 shorts) into coef[mb[k]]. */
 void launch_splat_intra(short *coef, const int *mb, const short *src, int n, cudaStream_t stream = 0);
 
-/** Reconstruct the next reference from the current device reference. kind: 0 skip, 1 intra, 2 inter. */
+/** Reconstruct the next reference from the current device reference. kind: 0 skip, 1 intra, 2 inter.
+ *  Inter coefficients are gathered per MB. Intra coefficients are packed; intra_slot[mb] is the pack index or -1. */
 void launch_recon(const unsigned char *ref_y, const unsigned char *ref_u, const unsigned char *ref_v,
                   unsigned char *dst_y, unsigned char *dst_u, unsigned char *dst_v,
-                  const unsigned char *kind, const int *mv, const int *cbp, const short *coef,
-                  int nmb, int q, int w, int h, cudaStream_t stream = 0);
+                  const unsigned char *kind, const int *mv, const int *cbp, const short *inter_coef,
+                  const short *intra_coef, const int *intra_slot, int nmb, int q, int w, int h,
+                  cudaStream_t stream = 0);
 
 }  // namespace cuda
 }  // namespace xvidgpu

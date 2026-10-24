@@ -517,6 +517,8 @@ void launch_me_16x16(const unsigned char *current, const unsigned char *ref,
 }
 
 /* Same orthonormal DCT-II matrix as src/dct_8x8.cpp. */
+__device__ int rl_bits_dev(int run, int level, int last);
+
 __constant__ float kC[8][8] = {
     {0.353553390593273762f,  0.353553390593273762f,  0.353553390593273762f,  0.353553390593273762f,
      0.353553390593273762f,  0.353553390593273762f,  0.353553390593273762f,  0.353553390593273762f},
@@ -854,37 +856,35 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
         sErr[i] = e * e;
       }
       __syncthreads();
+      const int z0 = kZz[tid];
+      const int z1 = kZz[tid + 32];
+      const int lv0 = sLev[z0];
+      const int lv1 = sLev[z1];
+      const unsigned mlo = __ballot_sync(0xffffffffu, lv0 != 0);
+      const unsigned mhi = __ballot_sync(0xffffffffu, lv1 != 0);
+      const uint64_t nz = (uint64_t)mlo | ((uint64_t)mhi << 32);
+      int mybits = 0;
+      if (nz) {
+        const int msb = 63 - __clzll(nz);
+        auto add_sym = [&](int pos, int level) {
+          if (!level)
+            return;
+          const uint64_t below = nz & (((uint64_t)1 << pos) - 1);
+          const int prev = below ? 63 - __clzll(below) : -1;
+          mybits += rl_bits_dev(pos - prev - 1, level, pos == msb);
+        };
+        add_sym(tid, lv0);
+        add_sym(tid + 32, lv1);
+      }
+      for (int off = 16; off > 0; off >>= 1)
+        mybits += __shfl_xor_sync(0xffffffffu, mybits, off);
       if (tid == 0) {
-        int zzlev[64];
         float distb = 0.f;
         for (int i = 0; i < 64; i++)
           distb += sErr[i];
-        int last = -1;
-        for (int i = 0; i < 64; i++) {
-          zzlev[i] = sLev[kZz[i]];
-          if (zzlev[i])
-            last = i;
-        }
-        int bbits = 0;
-        if (last >= 0) {
-          int run = 0;
-          for (int i = 0; i <= last; i++) {
-            if (!zzlev[i]) {
-              run++;
-              continue;
-            }
-            const int level = zzlev[i];
-            const int ab = level < 0 ? -level : level;
-            int nlen = 0;
-            if (ab < 64 && run < 64)
-              nlen = kInterLen[(((i == last) * 64 + run) * 64) + ab];
-            bbits += nlen ? nlen + 1 : 30;
-            run = 0;
-          }
-        }
         sDist += distb;
-        if (bbits) {
-          sBits += bbits;
+        if (mybits) {
+          sBits += mybits;
           sCbp |= 1 << (5 - blk);
         }
       }
@@ -1154,7 +1154,8 @@ __global__ void recon_kernel(const unsigned char *__restrict__ ref_y,
                              unsigned char *__restrict__ dst_y, unsigned char *__restrict__ dst_u,
                              unsigned char *__restrict__ dst_v, const unsigned char *__restrict__ kind,
                              const int *__restrict__ mv, const int *__restrict__ cbp,
-                             const short *__restrict__ coef, int q, int w, int h) {
+                             const short *__restrict__ inter_coef, const short *__restrict__ intra_coef,
+                             const int *__restrict__ intra_slot, int q, int w, int h) {
   const int mvi = (int)blockIdx.x;
   const int nmb = (w >> 4) * (h >> 4);
   if (mvi >= nmb)
@@ -1168,6 +1169,9 @@ __global__ void recon_kernel(const unsigned char *__restrict__ ref_y,
   const int x0 = mx * 16 + (dx >> 1), y0 = my * 16 + (dy >> 1);
   const int uvdxy = (((dy & 1) << 1) | (dx & 1)) | (dy & 2) | ((dx & 2) >> 1);
   __shared__ unsigned char py[256], pu[64], pv[64];
+  __shared__ short shb[64];
+  __shared__ int row_nz[8];
+  __shared__ int col_mode;
   if (knd == 1) {
     /* intra: no prediction */
   } else {
@@ -1176,32 +1180,80 @@ __global__ void recon_kernel(const unsigned char *__restrict__ ref_y,
     mc_plane(pv, 8, 8, ref_v, cw, cw, h >> 1, x0 >> 1, y0 >> 1, uvdxy & 1, (uvdxy >> 1) & 1, tid);
   }
   __syncthreads();
-  if (tid == 0 && knd != 0) {
-    const int qmul = q * 2, qadd = (q - 1) | 1;
-    const int blocks = cbp[mvi];
-    for (int b = 0; b < 6; b++) {
-      if (knd != 1 && !((blocks >> (5 - b)) & 1))
-        continue;
-      short blk[64];
-      const short *src = coef + ((size_t)mvi * 6 + b) * 64;
-      for (int i = 0; i < 64; i++)
-        blk[i] = src[i];
+  const int blocks = (knd == 0) ? 0 : cbp[mvi];
+  const int islot = (knd == 1 && intra_slot) ? intra_slot[mvi] : -1;
+  for (int b = 0; b < 6; b++) {
+    const bool coded = knd == 1 || (knd != 0 && ((blocks >> (5 - b)) & 1));
+    if (!coded)
+      continue;
+    const short *src = (knd == 1) ? intra_coef + ((size_t)islot * 6 + b) * 64
+                                  : inter_coef + ((size_t)mvi * 6 + b) * 64;
+    for (int i = tid; i < 64; i += 32) {
+      int l = src[i];
       if (knd == 1) {
-        const int scale = b < 4 ? kYdc[q] : kCdc[q];
-        dequant_intra_dev(blk, qmul, qadd, scale);
-      } else {
-        dequant_inter_dev(blk, qmul, qadd);
+        if (i == 0)
+          l *= (b < 4 ? kYdc[q] : kCdc[q]);
+        else if (l > 0)
+          l = l * (q * 2) + ((q - 1) | 1);
+        else if (l < 0)
+          l = l * (q * 2) - ((q - 1) | 1);
+      } else if (l > 0) {
+        l = l * (q * 2) + ((q - 1) | 1);
+      } else if (l < 0) {
+        l = l * (q * 2) - ((q - 1) | 1);
       }
-      idct_xvid_dev(blk);
-      if (b < 4) {
-        unsigned char *p = py + (b >> 1) * 128 + (b & 1) * 8;
-        store8(p, 16, blk, knd != 1);
-      } else {
-        store8(b == 4 ? pu : pv, 8, blk, knd != 1);
+      shb[i] = (short)l;
+    }
+    __syncthreads();
+    if (tid < 8) {
+      short *rowp = shb + tid * 8;
+      int nz = 0;
+      switch (tid) {
+        case 0: nz = idct_row(rowp, TAB04, RND0); break;
+        case 1: nz = idct_row(rowp, TAB17, RND1); break;
+        case 2: nz = idct_row(rowp, TAB26, RND2); break;
+        case 3: nz = idct_row(rowp, TAB35, RND3); break;
+        case 4: nz = idct_row(rowp, TAB04, RND4); break;
+        case 5: nz = idct_row(rowp, TAB35, RND5); break;
+        case 6: nz = idct_row(rowp, TAB26, RND6); break;
+        default: nz = idct_row(rowp, TAB17, RND7); break;
+      }
+      row_nz[tid] = nz;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int rows = 0x07;
+      if (row_nz[3]) rows |= 0x08;
+      if (row_nz[4]) rows |= 0x10;
+      if (row_nz[5]) rows |= 0x20;
+      if (row_nz[6]) rows |= 0x40;
+      if (row_nz[7]) rows |= 0x80;
+      col_mode = (rows & 0xF0) ? 2 : (rows & 0x08) ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid < 8) {
+      if (col_mode == 2)
+        idct_col_8(shb + tid);
+      else if (col_mode == 1)
+        idct_col_4(shb + tid);
+      else
+        idct_col_3(shb + tid);
+    }
+    __syncthreads();
+    if (tid < 8) {
+      unsigned char *p = (b < 4) ? py + (b >> 1) * 128 + (b & 1) * 8 + tid * 16
+                                 : (b == 4 ? pu : pv) + tid * 8;
+      for (int x = 0; x < 8; x++) {
+        int v = shb[tid * 8 + x];
+        if (knd != 1)
+          v += p[x];
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        p[x] = (unsigned char)v;
       }
     }
+    __syncthreads();
   }
-  __syncthreads();
   unsigned char *oy = dst_y + my * 16 * w + mx * 16;
   unsigned char *du = dst_u + my * 8 * cw + mx * 8;
   unsigned char *dv = dst_v + my * 8 * cw + mx * 8;
@@ -1233,10 +1285,11 @@ void launch_splat_intra(short *coef, const int *mb, const short *src, int n, cud
 
 void launch_recon(const unsigned char *ref_y, const unsigned char *ref_u, const unsigned char *ref_v,
                   unsigned char *dst_y, unsigned char *dst_u, unsigned char *dst_v,
-                  const unsigned char *kind, const int *mv, const int *cbp, const short *coef,
-                  int nmb, int q, int w, int h, cudaStream_t stream) {
+                  const unsigned char *kind, const int *mv, const int *cbp, const short *inter_coef,
+                  const short *intra_coef, const int *intra_slot, int nmb, int q, int w, int h,
+                  cudaStream_t stream) {
   recon_kernel<<<nmb, 32, 0, stream>>>(ref_y, ref_u, ref_v, dst_y, dst_u, dst_v, kind, mv, cbp,
-                                      coef, q, w, h);
+                                      inter_coef, intra_coef, intra_slot, q, w, h);
   CHECK_CUDA(cudaGetLastError());
 }
 

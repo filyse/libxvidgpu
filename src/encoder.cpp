@@ -2694,16 +2694,15 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
   impl->bcode = bwd_range.fcode();
   emit_vop_header(impl);
 
-  int row_fx = 0, row_fy = 0, row_bx = 0, row_by = 0;
-  for (unsigned my = 0; my < impl->mb_h; my++) {
-    row_fx = row_fy = row_bx = row_by = 0;
-    for (unsigned mx = 0; mx < impl->mb_w; mx++) {
-      const int mvi = (int)(my * impl->mb_w + mx);
+  write_rows(impl, [&](BitstreamWriter &rbs, int my) {
+    int row_fx = 0, row_fy = 0, row_bx = 0, row_by = 0;
+    for (int mx = 0; mx < (int)impl->mb_w; mx++) {
+      const int mvi = my * (int)impl->mb_w + mx;
       if (impl->coloc_skip.size() > (size_t)mvi && impl->coloc_skip[mvi])
         continue;
       const int mode = impl->mb_kind[mvi];
       if (mode == B_SKIP) {
-        write_mb_b_not_coded(bs);
+        write_mb_b_not_coded(rbs);
         continue;
       }
       const int k = impl->inter_of[mvi];
@@ -2714,23 +2713,23 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
       else if (mode == B_BWD) mb_type = 2;
       else mb_type = 3;
       if (mode == B_DIRECT && cbp == 0 && ddx_of[mvi] == 0 && ddy_of[mvi] == 0) {
-        write_mb_b_not_coded(bs);
+        write_mb_b_not_coded(rbs);
         continue;
       }
-      write_mb_b_coded(bs, mb_type, cbp);
+      write_mb_b_coded(rbs, mb_type, cbp);
       if (mode == B_DIRECT) {
-        write_motion_vector(bs, ddx_of[mvi], ddy_of[mvi], 1);
+        write_motion_vector(rbs, ddx_of[mvi], ddy_of[mvi], 1);
       } else if (mode == B_FWD) {
-        write_motion_vector(bs, impl->mb_dx[mvi] - row_fx, impl->mb_dy[mvi] - row_fy, impl->fcode);
+        write_motion_vector(rbs, impl->mb_dx[mvi] - row_fx, impl->mb_dy[mvi] - row_fy, impl->fcode);
         row_fx = impl->mb_dx[mvi];
         row_fy = impl->mb_dy[mvi];
       } else if (mode == B_BWD) {
-        write_motion_vector(bs, impl->mb_dx[mvi] - row_bx, impl->mb_dy[mvi] - row_by, impl->bcode);
+        write_motion_vector(rbs, impl->mb_dx[mvi] - row_bx, impl->mb_dy[mvi] - row_by, impl->bcode);
         row_bx = impl->mb_dx[mvi];
         row_by = impl->mb_dy[mvi];
       } else {
-        write_motion_vector(bs, impl->mb_dx[mvi] - row_fx, impl->mb_dy[mvi] - row_fy, impl->fcode);
-        write_motion_vector(bs, bdx2[mvi] - row_bx, bdy2[mvi] - row_by, impl->bcode);
+        write_motion_vector(rbs, impl->mb_dx[mvi] - row_fx, impl->mb_dy[mvi] - row_fy, impl->fcode);
+        write_motion_vector(rbs, bdx2[mvi] - row_bx, bdy2[mvi] - row_by, impl->bcode);
         row_fx = impl->mb_dx[mvi];
         row_fy = impl->mb_dy[mvi];
         row_bx = bdx2[mvi];
@@ -2740,11 +2739,11 @@ static void encode_b_vop(xvidgpu_encoder *enc, EncoderImpl *impl, unsigned b_dis
         const int (*coeffs)[64] = (const int (*)[64])(impl->inter_coeffs.data() + (size_t)k * 384);
         for (int b = 0; b < 6; b++) {
           if ((cbp >> (5 - b)) & 1)
-            write_inter_block_coeffs(bs, coeffs[b]);
+            write_inter_block_coeffs(rbs, coeffs[b]);
         }
       }
     }
-  }
+  });
 }
 
 static void encode_anchor_now(xvidgpu_encoder *enc, EncoderImpl *impl, const PendingPic &pic,
@@ -2846,10 +2845,17 @@ static void produce_group(xvidgpu_encoder *enc, EncoderImpl *impl, bool flushing
     impl->chroma_gpu = false;
   }
 
-  /* Keep past recon for B, then encode the future ref into rec. */
-  copy_i420(impl->last_y, impl->last_u, impl->last_v,
-            impl->rec_y.data(), impl->rec_u.data(), impl->rec_v.data(),
-            (int)impl->width, (int)impl->height);
+  /* Keep past recon for B by swapping buffers; the anchor overwrites rec completely. */
+  if (impl->last_y.size() == impl->rec_y.size() && !impl->last_y.empty() &&
+      impl->last_u.size() == impl->rec_u.size() && impl->last_v.size() == impl->rec_v.size()) {
+    impl->last_y.swap(impl->rec_y);
+    impl->last_u.swap(impl->rec_u);
+    impl->last_v.swap(impl->rec_v);
+  } else {
+    copy_i420(impl->last_y, impl->last_u, impl->last_v,
+              impl->rec_y.data(), impl->rec_u.data(), impl->rec_v.data(),
+              (int)impl->width, (int)impl->height);
+  }
   impl->b_group_n = std::min(n_b, (int)GpuBackend::kBSlots);
   for (int i = 0; i < impl->b_group_n; i++)
     impl->b_group[i] = &impl->pending[(size_t)i];
@@ -3255,7 +3261,7 @@ int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out) {
 }
 
 const char *xvidgpu_version(void) {
-  return "0.12.0";
+  return "0.13.0";
 }
 
 const char *xvidgpu_backend_name(void) {
