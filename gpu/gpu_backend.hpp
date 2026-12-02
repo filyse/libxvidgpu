@@ -215,6 +215,12 @@ struct GpuBackend {
 
   virtual bool supports_me() const { return false; }
   virtual bool supports_dct() const { return false; }
+
+  /** Page-lock a host buffer the encoder will upload. No-op if CUDA cannot lock it. */
+  virtual void pin_host(void *p, size_t n) {
+    (void)p;
+    (void)n;
+  }
 };
 
 /** Create CUDA backend if available. */

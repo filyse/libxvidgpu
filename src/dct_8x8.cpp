@@ -72,22 +72,63 @@ static void idct1d(const float *in, float *out) {
   }
 }
 
+static void transpose4(__m128 &r0, __m128 &r1, __m128 &r2, __m128 &r3) {
+  const __m128 t0 = _mm_unpacklo_ps(r0, r1);
+  const __m128 t1 = _mm_unpackhi_ps(r0, r1);
+  const __m128 t2 = _mm_unpacklo_ps(r2, r3);
+  const __m128 t3 = _mm_unpackhi_ps(r2, r3);
+  r0 = _mm_shuffle_ps(t0, t2, 0x44);
+  r1 = _mm_shuffle_ps(t0, t2, 0xEE);
+  r2 = _mm_shuffle_ps(t1, t3, 0x44);
+  r3 = _mm_shuffle_ps(t1, t3, 0xEE);
+}
+
+/* Four 4x4 blocks. Element (i, j) lands at (j, i); values are not changed. */
+static void transpose_8x8(float *m) {
+  __m128 a0 = _mm_loadu_ps(m + 0), b0 = _mm_loadu_ps(m + 4);
+  __m128 a1 = _mm_loadu_ps(m + 8), b1 = _mm_loadu_ps(m + 12);
+  __m128 a2 = _mm_loadu_ps(m + 16), b2 = _mm_loadu_ps(m + 20);
+  __m128 a3 = _mm_loadu_ps(m + 24), b3 = _mm_loadu_ps(m + 28);
+  __m128 a4 = _mm_loadu_ps(m + 32), b4 = _mm_loadu_ps(m + 36);
+  __m128 a5 = _mm_loadu_ps(m + 40), b5 = _mm_loadu_ps(m + 44);
+  __m128 a6 = _mm_loadu_ps(m + 48), b6 = _mm_loadu_ps(m + 52);
+  __m128 a7 = _mm_loadu_ps(m + 56), b7 = _mm_loadu_ps(m + 60);
+  transpose4(a0, a1, a2, a3);
+  transpose4(a4, a5, a6, a7);
+  transpose4(b0, b1, b2, b3);
+  transpose4(b4, b5, b6, b7);
+  _mm_storeu_ps(m + 0, a0);
+  _mm_storeu_ps(m + 4, a4);
+  _mm_storeu_ps(m + 8, a1);
+  _mm_storeu_ps(m + 12, a5);
+  _mm_storeu_ps(m + 16, a2);
+  _mm_storeu_ps(m + 20, a6);
+  _mm_storeu_ps(m + 24, a3);
+  _mm_storeu_ps(m + 28, a7);
+  _mm_storeu_ps(m + 32, b0);
+  _mm_storeu_ps(m + 36, b4);
+  _mm_storeu_ps(m + 40, b1);
+  _mm_storeu_ps(m + 44, b5);
+  _mm_storeu_ps(m + 48, b2);
+  _mm_storeu_ps(m + 52, b6);
+  _mm_storeu_ps(m + 56, b3);
+  _mm_storeu_ps(m + 60, b7);
+}
+
+/* Same orthonormal product as the scalar column pass. dct1d's add order is unchanged,
+ * so the coefficients match the matrix form; only the 8x8 transpose moved into SSE. */
 static void apply_sep(float *block, void (*xform)(const float *, float *)) {
-  float row[8], col[8], tmp[64];
+  float tmp[64];
+  float row[8];
+  for (int y = 0; y < 8; y++)
+    xform(block + y * 8, tmp + y * 8);
+  transpose_8x8(tmp);
   for (int y = 0; y < 8; y++) {
+    xform(tmp + y * 8, row);
     for (int x = 0; x < 8; x++)
-      row[x] = block[y * 8 + x];
-    xform(row, col);
-    for (int x = 0; x < 8; x++)
-      tmp[y * 8 + x] = col[x];
+      block[y * 8 + x] = row[x];
   }
-  for (int x = 0; x < 8; x++) {
-    for (int y = 0; y < 8; y++)
-      col[y] = tmp[y * 8 + x];
-    xform(col, row);
-    for (int y = 0; y < 8; y++)
-      block[y * 8 + x] = row[y];
-  }
+  transpose_8x8(block);
 }
 
 }  // namespace

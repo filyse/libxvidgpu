@@ -2,19 +2,21 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-Версия **0.15.3** (2026-10-25). Лицензия [MIT](LICENSE).
+Версия **0.36.2** (2026-12-02). Лицензия [MIT](LICENSE).
 
 ## Зачем это
 
 Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME, RD/DCT inter, chroma и recon P-VOP на CUDA, VLC на CPU.
 
-## Что умеет 0.7.0
+## Что умеет 0.36.2
 
 - I-VOP / P-VOP / B-VOP (`--bframes` — максимум B подряд, по умолчанию 2; `0` = IPPP). Число B адаптивное: на резком движении кадр идёт как P, как в XviD.
-- Качество за один проход против 2-pass `xvid_encraw` (StaxRip «XviD 192»): на шести клипах 0.7.0 даёт BD-rate VMAF −3.7%, PSNR +1.2%. RD inter на GPU (уровни H.263, без trellis победителя), GOP 100 ([docs/STATUS.md](docs/STATUS.md)).
+- Контейнер 1080p → 720×400 с параллельным MP3 192 kbps держит около 970+ fps. Звук пишется в тот же AVI, без второго прохода по видео.
+- Даунскейл: NVDEC + `scale_cuda` bilinear, при уменьшении кадра лёгкий `unsharp` по яркости (уровень Lanczos, без диагональной лесенки). CPU-путь — `lanczos`. `XVIDGPU_NO_SHARP=1` отключает коррекцию.
+- Тёмные сцены не теряют мелкую текстуру: RC не задирает q на склейке, B-квантизатор `1.25·qp+1`, слабые AC не срезаются мёртвой зоной.
+- Качество за один проход против 2-pass `xvid_encraw` (замер 0.7.0, шесть клипов): BD-rate VMAF −3.7%, PSNR +1.2%. GOP 100 ([docs/STATUS.md](docs/STATUS.md)).
 - NTSC 23.976 в AVI и в VOL — одна дробь `24000/1001` (MediaInfo без второй строки Original 23976/1000).
 - GUI показывает, что видео кодирует libxvidgpu, и проверяет подпись в готовом файле. Кнопка «Стоп» (API: `xvidgpu_job.should_stop`).
-- CUDA ME (half-pel в битстриме), NVDEC + `scale_cuda` на входе, mux MP3 192 kbps 48 kHz.
 - CLI `xvidgpuC` (лог как у NVEncC) и GUI `xvidgpuGUI`.
 - C API: кадр → байты, или файл → AVI (`xvidgpu_encode_file`).
 
@@ -46,8 +48,8 @@ cmake --build build-cuda
 
 | Документ | Содержание |
 |----------|------------|
-| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.4.1 и замер 0.7.0: скорость, качество, инварианты |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Скорость: 0.5.0–0.15.3. На `hard80` то же видео, CLI около 900–1000 fps |
+| [docs/STATUS.md](docs/STATUS.md) | Снимок 0.36.2, замер 0.7.0 и инварианты |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Скорость и качество: 0.5.0–0.36.2. Чёткий даунскейл и детали тёмных сцен при ~970+ fps, параллельный звук |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Швы и поток кадра |
 | [docs/API.md](docs/API.md) | Контракт `xvidgpu.h` |
 | [docs/PORTABLE.md](docs/PORTABLE.md) | Папка для чужой машины |

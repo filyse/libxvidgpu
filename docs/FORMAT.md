@@ -1,10 +1,10 @@
 # MPEG-4 Part 2 encoding pipeline (libxvidgpu)
 
-Факт в коде на 0.15.3. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
+Факт в коде на 0.36.2. Словарь: [CONTEXT.md](../CONTEXT.md). Швы: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Сейчас в коде
 
-I-VOP и P-VOP. P: CUDA (или CPU) ME → MC → residual → CPU DCT → H.263 quant → VLC → Walken IDCT recon. AVI FourCC XVID. Аудио — отдельный ffmpeg mux MP3.
+I-VOP, P-VOP и B-VOP. P: CUDA (или CPU) ME → MC → residual → CPU DCT → H.263 quant → VLC → Walken IDCT recon. AVI FourCC XVID. Аудио — CBR MP3 192 kbps, кодируется параллельно с видео и пишется в тот же AVI (`01wb`). Если параллельный lame не стартовал, остаётся прежний mux через ffmpeg после видео.
 
 ## Encoding stages
 

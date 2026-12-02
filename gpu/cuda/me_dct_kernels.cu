@@ -931,9 +931,11 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
        * order, so the distortion matches the serial sum. */
       const int lev_base = ((int)mvi * nper + k) * 384 + blk * 64;
       for (int i = tid; i < 64; i += 32) {
-        const float c = a[i];
-        const float mag = c < 0.f ? -c : c;
-        int l = (int)(mag / (float)qmul);
+      const float c = a[i];
+      const float mag = c < 0.f ? -c : c;
+      int l = (int)(mag / (float)qmul);
+      if (l == 0 && mag >= 1.80f * (float)q)
+        l = 1;
         if (c < 0.f)
           l = -l;
         sLev[i] = l;

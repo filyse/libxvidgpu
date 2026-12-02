@@ -50,7 +50,7 @@ int RateControl::q_for_intra() const {
 
 static double b_quant(double qp, int mode) {
   switch (mode) {
-    case 1: return 1.5 * qp + 1.0;
+    case 1: return 1.25 * qp + 1.0;
     case 2: return qp + std::max(2.0, qp * 0.5);
     case 3: return 1.25 * qp + 1.5;
     default: return qp + 2.0;
@@ -86,7 +86,7 @@ double RateControl::target_bits(double cp, double mean_cp) const {
   double deficit = (double)total_bits - bpf * frames;
   deficit = std::max(deficit, -bank_frac * bpf * win);
   const double share = qcomp > 0.0 && cp > 0.0 && mean_cp > 0.0 ? std::pow(cp / mean_cp, qcomp) : 1.0;
-  return std::clamp((bpf - deficit / win) * share, 0.3 * bpf, 3.0 * bpf);
+  return std::clamp((bpf - deficit / win) * share, 0.45 * bpf, 3.0 * bpf);
 }
 
 double RateControl::solve_q(const double cx[3], double target) const {
@@ -130,15 +130,22 @@ void RateControl::update(unsigned vop_bits, int type, int q_used) {
   frames++;
 
   const double c = (double)vop_bits * (double)std::max(1, q_used);
+  bool is_cut = false;
   if (type == kI) {
-    /* Without this the first P-VOPs after a cut are coded with the previous scene's quant. */
+    /* Without this the first P-VOPs after a cut are coded with the previous scene's quant.
+     * Reset cplx[kI] to c on a cut so stale intra complexity does not spike solve_q. */
     const double r = scene_ratio(c, cplx[kI]);
-    const double rp = std::pow(r, cut_exp);
-    cplx[kP] *= rp;
-    cplx[kB] *= rp;
+    if (r != 1.0) {
+      is_cut = true;
+      const double rp = std::pow(r, cut_exp);
+      cplx[kI] = c;
+      cplx[kP] *= rp;
+      cplx[kB] *= rp;
+    }
   }
   const double alpha = type == kI ? 0.5 : 0.3;
-  cplx[type] = cplx[type] > 0 ? (1.0 - alpha) * cplx[type] + alpha * c : c;
+  if (!is_cut)
+    cplx[type] = cplx[type] > 0 ? (1.0 - alpha) * cplx[type] + alpha * c : c;
   /* Until a type has been seen, guess it from intra: P ~1/3, B ~1/7 of I at equal q. */
   if (cplx[kP] <= 0) cplx[kP] = cplx[kI] / 3.0;
   if (cplx[kB] <= 0) cplx[kB] = (cplx[kP] > 0 ? cplx[kP] : cplx[kI] / 3.0) / 2.5;
@@ -156,7 +163,8 @@ void RateControl::update(unsigned vop_bits, int type, int q_used) {
   cplx_n++;
   const double mean = (prior_cplx * window + cplx_sum) / (window + cplx_n);
   const double sol = solve_q(cplx, target_bits(cplx[kP], mean));
-  const double step = std::max(1.0, qf * step_frac);
+  const double step = is_cut ? std::max(1.0, std::fabs(sol - qf) * 0.75)
+                             : std::max(1.0, qf * step_frac);
   qf = std::clamp(sol, qf - step, qf + step);
   q = std::clamp((int)std::lround(qf), min_q, max_q);
 }

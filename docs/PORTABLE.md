@@ -8,7 +8,7 @@
 |------|--------|
 | `xvidgpuGUI.exe`, `xvidgpuC.exe`, `xvidgpu.dll` | кодер |
 | `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcomp140.dll` | MSVC + OpenMP |
-| `ffmpeg.exe`, `ffprobe.exe` + `av*.dll` / `sw*.dll` | декод MKV/MP4 и mux MP3 |
+| `ffmpeg.exe`, `ffprobe.exe` + `av*.dll` / `sw*.dll` | декод MKV/MP4 и параллельный MP3 192 kbps |
 
 CUDA runtime вшит в `xvidgpu.dll` (статический `cudart`). `nvcuda.dll` даёт драйвер NVIDIA, его нельзя легально/полезно класть в папку. Без драйвера DLL всё равно грузится: `create_cuda_backend()` возвращает `nullptr`, путь CPU.
 
@@ -30,4 +30,4 @@ Job ищет ffmpeg рядом с `xvidgpu.dll`, затем `ffmpeg\`, `bin\`, �
 
 - Не работает на Linux / macOS / ARM.
 - Не делает Video Encode в диспетчере задач (это NVENC, его нет).
-- Не держит 470 fps на всём эпизоде — см. [STATUS.md](STATUS.md).
+- Контейнер 1080p → 720×400 с параллельным MP3 держит около 970+ fps. Старые замеры чистого 720×400 — в [STATUS.md](STATUS.md).

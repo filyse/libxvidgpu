@@ -28,6 +28,9 @@ private:
 class CudaBackend : public GpuBackend {
 public:
   ~CudaBackend() override {
+    for (int i = 0; i < npin_; i++)
+      cudaHostUnregister(pins_[i].p);
+    npin_ = 0;
     if (prof_) {
       std::fprintf(stderr, "prof gpu me kernels   %8.3f s in %d calls\n", prof_ms_ / 1000.0,
                    prof_calls_);
@@ -161,21 +164,25 @@ public:
       return false;
     if (!ref_ready_ || !h_cur_base_ || !d_cur_base_)
       return false;
-    if (up_cur_ev_ && cudaEventSynchronize(up_cur_ev_) != cudaSuccess)
-      return false;
     const size_t plane = (size_t)w * (size_t)h;
     const size_t ch = plane / 4;
-    std::memcpy(h_cur_, cur, plane);
+    const bool packed = cur_u && cur_v && cur_u == cur + plane && cur_v == cur_u + ch;
     size_t bytes = plane;
-    if (cur_u && cur_v) {
-      std::memcpy(h_cur_u_, cur_u, ch);
-      std::memcpy(h_cur_v_, cur_v, ch);
+    cur_chroma_ = cur_u && cur_v;
+    if (cur_chroma_)
       bytes = plane + 2 * ch;
-      cur_chroma_ = true;
-    } else {
-      cur_chroma_ = false;
+    const unsigned char *src = cur;
+    if (!(packed || !cur_chroma_) || !range_pinned(cur, bytes)) {
+      if (up_cur_ev_ && cudaEventSynchronize(up_cur_ev_) != cudaSuccess)
+        return false;
+      std::memcpy(h_cur_, cur, plane);
+      if (cur_chroma_) {
+        std::memcpy(h_cur_u_, cur_u, ch);
+        std::memcpy(h_cur_v_, cur_v, ch);
+      }
+      src = h_cur_base_;
     }
-    if (cudaMemcpyAsync(d_cur_base_, h_cur_base_, bytes, cudaMemcpyHostToDevice, stream_) !=
+    if (cudaMemcpyAsync(d_cur_base_, src, bytes, cudaMemcpyHostToDevice, stream_) !=
         cudaSuccess)
       return false;
     if (up_cur_ev_)
@@ -596,8 +603,12 @@ public:
       /* A slot that was started but never finished may still be reading its staging buffer. */
       if (s.started && s.done && cudaEventSynchronize(s.done) != cudaSuccess)
         return false;
-      std::memcpy(s.h_cur, cur, plane);
-      if (cudaMemcpyAsync(s.d_cur, s.h_cur, plane, cudaMemcpyHostToDevice, stream_) !=
+      const unsigned char *src = cur;
+      if (!range_pinned(cur, plane)) {
+        std::memcpy(s.h_cur, cur, plane);
+        src = s.h_cur;
+      }
+      if (cudaMemcpyAsync(s.d_cur, src, plane, cudaMemcpyHostToDevice, stream_) !=
           cudaSuccess)
         return false;
       s.started = 0;
@@ -722,6 +733,14 @@ public:
   bool supports_me() const override { return true; }
   bool supports_dct() const override { return true; }
 
+  void pin_host(void *p, size_t n) override {
+    if (!p || n == 0 || range_pinned(p, n) || npin_ >= 24)
+      return;
+    if (cudaHostRegister(p, n, cudaHostRegisterDefault) != cudaSuccess)
+      return;
+    pins_[npin_++] = PinRange{p, n};
+  }
+
 private:
   /* One B-VOP in flight: its luma, forward + backward results, and the event after both. */
   struct BSlot {
@@ -797,6 +816,23 @@ private:
   bool pending_ = false;
   int pending_mb_ = 0;
   int pending_sets_ = 0;
+  struct PinRange {
+    void *p;
+    size_t n;
+  };
+  PinRange pins_[24] = {};
+  int npin_ = 0;
+
+  bool range_pinned(const void *p, size_t n) const {
+    const auto *b = static_cast<const unsigned char *>(p);
+    for (int i = 0; i < npin_; i++) {
+      const auto *s = static_cast<const unsigned char *>(pins_[i].p);
+      if (b >= s && b + n <= s + pins_[i].n)
+        return true;
+    }
+    return false;
+  }
+
   bool prof_ = false;
   cudaEvent_t ev0_ = nullptr, ev1_ = nullptr;
   double prof_ms_ = 0.0;

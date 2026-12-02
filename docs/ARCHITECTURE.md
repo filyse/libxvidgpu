@@ -24,7 +24,7 @@ NVENC формат XviD не умеет ([ADR-0001](adr/0001-software-gpu-mpeg4-
 | `xvidgpu_flush` | Слить отложенные VOP (B-VOP: якорь, затем B в decode order) |
 | `xvidgpu_encoder_destroy` | Освободить Encoder и GPU |
 | `xvidgpu_encode_file` | Y4M / I420 / контейнер → AVI или elementary |
-| `xvidgpu_version` | `"0.15.3"` |
+| `xvidgpu_version` | `"0.36.2"` |
 | `xvidgpu_backend_name` | `"cuda"` после успешного create, иначе `"cpu"` |
 
 Инварианты:
@@ -73,11 +73,11 @@ DCT на GPU не в горячем пути: residual уже на хосте, H
 
 ### BitstreamWriter (`src/quadrant_bitstream.*`)
 
-Имя файла историческое. При `bit_pos_ == 8` padding-байт не пишется.
+Имя файла историческое. `put_bits` копит биты в `uint64_t` и сбрасывает по 32; раскладка байтов перед `append` та же, что у побайтового писателя. При `bit_pos_ == 8` padding-байт не пишется.
 
 ### DCT / IDCT / Quant
 
-CPU orthonormal DCT-II, Walken IDCT (как ffmpeg `xvididct`), H.263 quant. SIMD на горячих местах (`store_idct_add`, DCT-1D).
+CPU orthonormal DCT-II, Walken IDCT (как ffmpeg `xvididct`), H.263 quant. SIMD на горячих местах (`store_idct_add`, DCT-1D, транспонирование 8×8).
 
 ### GpuBackend (`gpu/gpu_backend.hpp`)
 
@@ -88,13 +88,13 @@ CPU orthonormal DCT-II, Walken IDCT (как ffmpeg `xvididct`), H.263 quant. SIM
 | `upload_reference` | persistent luma на device |
 | `run_dct_8x8` | есть, Encoder не зовёт в P-пути |
 
-Ядро ME (`me_dct_kernels.cu`): 256 нитей на MB, shared 16×16, step-2, ±1 integer, half-pel если SAD ≥ 800, early-out если colocated ≤ `skip_sad`.
+Ядро ME (`me_dct_kernels.cu`): 256 нитей на MB, shared 16×16, step-2, ±1 integer, half-pel. Early-out в ноль, если colocated SAD ≤ `skip_sad` (`min(16·q, 240)` на входе ME). Редукция — дерево в shared memory.
 
 `nvcuda.dll` — только драйвер. Нет GPU → `create_cuda_backend()` = `nullptr` → Null backend.
 
 ### Job (`src/job.cpp`)
 
-Контейнер → ffmpeg Y4M pipe (NVDEC + `scale_cuda` по умолчанию). Prefetch следующего кадра в `std::thread`. Packed I420 без `fill_plane`. AVI index резервируется, если известен `total`. После видео — mux MP3, если в источнике есть звук (`XVIDGPU_NO_AUDIO=1` отключает).
+Контейнер → ffmpeg Y4M pipe: NVDEC + `scale_cuda` bilinear, при уменьшении кадра после `hwdownload` — `unsharp=3:3:0.18` только по яркости (`XVIDGPU_NO_SHARP=1` отключает). CPU-путь — `scale` lanczos. Чтение идёт в кольцо из 8 слотов через 8 МБ pipe. Packed I420 без `fill_plane`; слоты и пул кадров регистрируются в `cudaHostRegister`. AVI index резервируется, если известен `total`. MP3 192 kbps 48 kHz кодируется вместе с видео и пишется в тот же AVI (`01wb`); если lame не стартовал, остаётся mux ffmpeg после видео. `XVIDGPU_NO_AUDIO=1` отключает звук.
 
 ffmpeg ищется рядом с `xvidgpu.dll`, затем `C:\FFmpeg\bin`, затем PATH.
 

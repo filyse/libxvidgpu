@@ -13,9 +13,13 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <cstddef>
 
 namespace xvidgpu {
 int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, xvidgpu_output *out);
+void pin_frame(xvidgpu_encoder *enc, void *p, size_t n);
+void warm_pic_pool(xvidgpu_encoder *enc, bool pin);
 }
 
 #ifdef _WIN32
@@ -28,6 +32,7 @@ int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, xvidg
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #else
@@ -243,6 +248,138 @@ unsigned probe_duration_frames(const char *path, unsigned fps_n, unsigned fps_d)
   return (unsigned)(dur * (double)fps_n / (double)fps_d + 0.5);
 }
 
+struct SourceProbe {
+  double duration = 0;
+  unsigned width = 0;
+  unsigned height = 0;
+  bool audio = false;
+};
+
+/* One process for duration, source dimensions, and "is there an audio stream". */
+SourceProbe probe_source(const char *path) {
+  SourceProbe r;
+  std::string cmd = quote_cmd(find_tool("ffprobe")) +
+      " -v error -show_entries format=duration:stream=codec_type,width,height"
+      " -of default=noprint_wrappers=1 " + quote_cmd(path);
+#ifdef _WIN32
+  cmd = "\"" + cmd + "\"";
+#endif
+  FILE *fp = XVID_POPEN(cmd.c_str(), "r");
+  if (!fp)
+    return r;
+  char line[256];
+  while (std::fgets(line, sizeof(line), fp)) {
+    if (std::strncmp(line, "codec_type=audio", 16) == 0) {
+      r.audio = true;
+    } else if (std::strncmp(line, "width=", 6) == 0) {
+      const unsigned v = (unsigned)std::strtoul(line + 6, nullptr, 10);
+      if (v > r.width)
+        r.width = v;
+    } else if (std::strncmp(line, "height=", 7) == 0) {
+      const unsigned v = (unsigned)std::strtoul(line + 7, nullptr, 10);
+      if (v > r.height)
+        r.height = v;
+    } else if (std::strncmp(line, "duration=", 9) == 0) {
+      char *end = nullptr;
+      const double d = std::strtod(line + 9, &end);
+      if (end != line + 9 && d > 0)
+        r.duration = d;
+    }
+  }
+  XVID_PCLOSE(fp);
+  return r;
+}
+
+/* MPEG-1 Layer III frame size. 0 = need more bytes, -1 = not a header. */
+int mp3_frame_bytes(const unsigned char *h, size_t avail) {
+  if (avail < 4)
+    return 0;
+  if (h[0] != 0xFF || (h[1] & 0xE0) != 0xE0)
+    return -1;
+  const int ver = (h[1] >> 3) & 3;
+  const int layer = (h[1] >> 1) & 3;
+  const int br = (h[2] >> 4) & 15;
+  const int sr = (h[2] >> 2) & 3;
+  const int pad = (h[2] >> 1) & 1;
+  if (ver != 3 || layer != 1 || br == 0 || br == 15 || sr == 3)
+    return -1;
+  static const int kBr[16] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+  static const int kSr[4] = {44100, 48000, 32000, 0};
+  const int bitrate = kBr[br] * 1000;
+  const int rate = kSr[sr];
+  if (!bitrate || !rate)
+    return -1;
+  const int n = 144 * bitrate / rate + pad;
+  if (n < 4)
+    return -1;
+  if ((size_t)n > avail)
+    return 0;
+  return n;
+}
+
+#ifdef _WIN32
+FILE *popen_ffmpeg_win(const std::string &cmd, HANDLE *out_proc) {
+  *out_proc = nullptr;
+  std::vector<char> line(cmd.begin(), cmd.end());
+  line.push_back('\0');
+  SECURITY_ATTRIBUTES sa;
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = nullptr;
+  sa.bInheritHandle = TRUE;
+  HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+  HANDLE rd = nullptr, wr = nullptr;
+  /* 8 MB pipe (~18 Y4M frames at 720x400) so NVDEC does not stall on 4 KB _popen chunks. */
+  if (nul == INVALID_HANDLE_VALUE || !CreatePipe(&rd, &wr, &sa, 8 << 20)) {
+    if (nul != INVALID_HANDLE_VALUE)
+      CloseHandle(nul);
+    if (rd)
+      CloseHandle(rd);
+    if (wr)
+      CloseHandle(wr);
+    return nullptr;
+  }
+  SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA si;
+  std::memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  si.hStdInput = nul;
+  si.hStdOutput = wr;
+  si.hStdError = nul;
+  PROCESS_INFORMATION pi;
+  std::memset(&pi, 0, sizeof(pi));
+  if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                      nullptr, &si, &pi)) {
+    CloseHandle(nul);
+    CloseHandle(rd);
+    CloseHandle(wr);
+    return nullptr;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(wr);
+  CloseHandle(nul);
+  const int fd = _open_osfhandle((intptr_t)rd, _O_RDONLY | _O_BINARY);
+  if (fd < 0) {
+    CloseHandle(rd);
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    return nullptr;
+  }
+  FILE *fp = _fdopen(fd, "rb");
+  if (!fp) {
+    _close(fd);
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    return nullptr;
+  }
+  std::setvbuf(fp, nullptr, _IOFBF, 1 << 20);
+  *out_proc = pi.hProcess;
+  return fp;
+}
+#endif
+
 FILE *popen_ffmpeg(const std::string &cmd) {
 #ifdef _WIN32
   const std::string wrapped = "\"" + cmd + "\"";
@@ -255,26 +392,32 @@ FILE *popen_ffmpeg(const std::string &cmd) {
   return fp;
 }
 
-/* gpu: NVDEC + scale_cuda bilinear. cpu: libavcodec bicubic.
+/* gpu: NVDEC + scale_cuda bilinear + light 3x3 inverse-tent luma sharpen when shrinking.
  * scale_cuda bicubic/lanczos are a fixed 4x4 tap: shrinking 1080p aliases into stairs.
- * bilinear widens a little with the ratio and sits next to swscale bicubic, a bit sharper.
- * fps_n==0: do not pass -r, keep the source frame rate. */
+ * bilinear anti-aliases diagonals cleanly; 3x3 unsharp (0.22) restores Lanczos passband MTF.
+ * cpu: libavcodec + swscale lanczos. fps_n==0: keep source frame rate. */
 FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
-                      unsigned fps_n, unsigned fps_d, bool gpu) {
+                      unsigned fps_n, unsigned fps_d, bool gpu, bool downscale
+#ifdef _WIN32
+                      , HANDLE *out_proc
+#endif
+                      ) {
   std::string vf;
   std::string hw;
-    if (gpu) {
+  const bool sharp = downscale && std::getenv("XVIDGPU_NO_SHARP") == nullptr;
+  const char *post = sharp ? ",unsharp=3:3:0.18:3:3:0.0,setsar=1" : ",setsar=1";
+  if (gpu) {
     hw = " -hwaccel cuda -hwaccel_output_format cuda";
     if (w >= 16 && h >= 16)
       vf = "scale_cuda=w=" + std::to_string(w) + ":h=" + std::to_string(h) +
-           ":interp_algo=bilinear:format=yuv420p,hwdownload,format=yuv420p,setsar=1";
+           ":interp_algo=bilinear:format=yuv420p,hwdownload,format=yuv420p" + post;
     else
       vf = "scale_cuda=w=trunc(iw/16)*16:h=trunc(ih/16)*16:interp_algo=bilinear:format=yuv420p,"
            "hwdownload,format=yuv420p,setsar=1";
   } else if (w >= 16 && h >= 16) {
-    vf = "scale=" + std::to_string(w) + ":" + std::to_string(h) + ":flags=bicubic,setsar=1";
+    vf = "scale=" + std::to_string(w) + ":h=" + std::to_string(h) + ":flags=lanczos,setsar=1";
   } else {
-    vf = "scale=trunc(iw/16)*16:trunc(ih/16)*16,setsar=1";
+    vf = "scale=trunc(iw/16)*16:trunc(ih/16)*16:flags=lanczos,setsar=1";
   }
   std::string rate;
   if (fps_n) {
@@ -287,6 +430,10 @@ FILE *open_ffmpeg_y4m(const char *path, unsigned w, unsigned h,
       " -an -vf \"" + vf + "\"" +
       " -pix_fmt yuv420p" + rate +
       " -f yuv4mpegpipe pipe:1";
+#ifdef _WIN32
+  if (out_proc)
+    return popen_ffmpeg_win(cmd, out_proc);
+#endif
   return popen_ffmpeg(cmd);
 }
 
@@ -419,6 +566,230 @@ std::string fmt_eta(double sec) {
   return buf;
 }
 
+/* libmp3lame runs while video encodes. Frames are pulled into the AVI as 01wb chunks. */
+struct AudioPump {
+  ~AudioPump() { shutdown(); }
+
+  bool start(const char *source) {
+#ifdef _WIN32
+    if (!source)
+      return false;
+    data_.reserve(1 << 20);
+    lens_.reserve(4096);
+    /* Single-thread demux/decode + below-normal priority so lame runs on cores left idle
+     * by GPU waits and VLC, instead of stalling 16-thread OpenMP barriers. */
+    std::string cmd = quote_cmd(find_tool("ffmpeg")) +
+        " -hide_banner -loglevel error -nostdin -threads 1 -i " + quote_cmd(source) +
+        " -vn -threads 1 -c:a libmp3lame -b:a 192k -ac 2 -ar 48000 -write_xing 0 -id3v2_version 0 -f mp3 pipe:1";
+    std::vector<char> line(cmd.begin(), cmd.end());
+    line.push_back('\0');
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE rd = nullptr, wr = nullptr;
+    if (nul == INVALID_HANDLE_VALUE || !CreatePipe(&rd, &wr, &sa, 1 << 20)) {
+      if (nul != INVALID_HANDLE_VALUE)
+        CloseHandle(nul);
+      if (rd)
+        CloseHandle(rd);
+      if (wr)
+        CloseHandle(wr);
+      return false;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si;
+    std::memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi;
+    std::memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si,
+                        &pi)) {
+      CloseHandle(nul);
+      CloseHandle(rd);
+      CloseHandle(wr);
+      return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(wr);
+    CloseHandle(nul);
+    proc_ = pi.hProcess;
+    read_ = rd;
+    th_ = std::thread([this] { read_loop(); });
+    return true;
+#else
+    (void)source;
+    return false;
+#endif
+  }
+
+  void join_natural() {
+    natural_ = true;
+    if (th_.joinable())
+      th_.join();
+  }
+
+  bool failed() const { return failed_.load(std::memory_order_relaxed); }
+  int written() const { return written_; }
+
+  int drain(xvidgpu::AviWriter &avi, unsigned video_frames, unsigned fps_n, unsigned fps_d,
+            bool all) {
+    if (!fps_n)
+      fps_n = 25;
+    if (!fps_d)
+      fps_d = 1;
+    int n = 0;
+    unsigned char fr[2048];
+    for (;;) {
+      if (!all) {
+        const unsigned long long j = (unsigned long long)written_;
+        const unsigned long long rhs =
+            (video_frames * (unsigned long long)fps_d + 2ull * fps_n) * 48000ull;
+        if (j * 1152ull * fps_n > rhs)
+          break;
+      }
+      const unsigned short len = pop(fr);
+      if (!len)
+        break;
+      if (!avi.write_audio(fr, (unsigned)len)) {
+        failed_.store(true, std::memory_order_relaxed);
+        break;
+      }
+      written_++;
+      n++;
+    }
+    return n;
+  }
+
+  void shutdown() {
+#ifdef _WIN32
+    if (!natural_ && proc_)
+      TerminateProcess(proc_, 1);
+    if (th_.joinable())
+      th_.join();
+    if (read_)
+      CloseHandle(read_);
+    if (proc_)
+      CloseHandle(proc_);
+    read_ = nullptr;
+    proc_ = nullptr;
+#endif
+  }
+
+ private:
+  unsigned short pop(unsigned char (&out)[2048]) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (idx_r_ >= lens_.size())
+      return 0;
+    const unsigned short len = lens_[idx_r_++];
+    if (len > sizeof(out) || byte_r_ + len > data_.size())
+      return 0;
+    std::memcpy(out, data_.data() + byte_r_, len);
+    byte_r_ += len;
+    if (idx_r_ >= 1024 && idx_r_ * 2 >= lens_.size()) {
+      lens_.erase(lens_.begin(), lens_.begin() + (std::ptrdiff_t)idx_r_);
+      data_.erase(data_.begin(), data_.begin() + (std::ptrdiff_t)byte_r_);
+      idx_r_ = 0;
+      byte_r_ = 0;
+    }
+    return len;
+  }
+
+  void push_chunk(const unsigned char *base, const unsigned short *flens, size_t count,
+                  size_t total_bytes) {
+    if (!count)
+      return;
+    std::lock_guard<std::mutex> lk(mu_);
+    data_.insert(data_.end(), base, base + total_bytes);
+    lens_.insert(lens_.end(), flens, flens + count);
+  }
+
+  void read_loop() {
+#ifdef _WIN32
+    std::vector<unsigned char> buf;
+    buf.reserve(1 << 16);
+    unsigned char tmp[16384];
+    unsigned short batch_len[128];
+    for (;;) {
+      DWORD n = 0;
+      if (!ReadFile(read_, tmp, sizeof(tmp), &n, nullptr) || n == 0)
+        break;
+      buf.insert(buf.end(), tmp, tmp + n);
+      size_t i = 0;
+      size_t run_start = 0, run_bytes = 0, run_n = 0;
+      auto flush_run = [&]() {
+        if (run_n) {
+          push_chunk(buf.data() + run_start, batch_len, run_n, run_bytes);
+          run_n = 0;
+          run_bytes = 0;
+        }
+      };
+      while (buf.size() - i >= 4) {
+        if (buf[i] == 'I' && buf[i + 1] == 'D' && buf[i + 2] == '3') {
+          flush_run();
+          if (buf.size() - i < 10)
+            break;
+          const int sz = ((buf[i + 6] & 0x7f) << 21) | ((buf[i + 7] & 0x7f) << 14) |
+                         ((buf[i + 8] & 0x7f) << 7) | (buf[i + 9] & 0x7f);
+          if (buf.size() - i < (size_t)10 + (size_t)sz)
+            break;
+          i += 10 + (size_t)sz;
+          continue;
+        }
+        const int fl = mp3_frame_bytes(buf.data() + i, buf.size() - i);
+        if (fl == 0)
+          break;
+        if (fl < 0 || fl > 2048) {
+          flush_run();
+          i++;
+          continue;
+        }
+        if (run_n == 0)
+          run_start = i;
+        batch_len[run_n++] = (unsigned short)fl;
+        run_bytes += (size_t)fl;
+        i += (size_t)fl;
+        if (run_n == 128)
+          flush_run();
+      }
+      flush_run();
+      if (i)
+        buf.erase(buf.begin(), buf.begin() + (std::ptrdiff_t)i);
+    }
+    DWORD code = 1;
+    if (proc_ && WaitForSingleObject(proc_, 10000) == WAIT_OBJECT_0)
+      GetExitCodeProcess(proc_, &code);
+    if (code != 0) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (lens_.empty())
+        failed_.store(true, std::memory_order_relaxed);
+    }
+#endif
+  }
+
+  std::mutex mu_;
+  std::vector<unsigned char> data_;
+  std::vector<unsigned short> lens_;
+  size_t byte_r_ = 0;
+  size_t idx_r_ = 0;
+  std::thread th_;
+  std::atomic<bool> failed_{false};
+  bool natural_ = false;
+  int written_ = 0;
+#ifdef _WIN32
+  HANDLE read_ = nullptr;
+  HANDLE proc_ = nullptr;
+#endif
+};
+
 }  // namespace
 
 extern "C" {
@@ -428,14 +799,34 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return -1;
 
   FILE *in = nullptr;
+#ifdef _WIN32
+  HANDLE video_proc = nullptr;
+#endif
   bool pipe_in = false;
   bool y4m = false;
   FILE *out = nullptr;
   xvidgpu::AviWriter avi;
+  AudioPump audio;
   const bool want_avi = xvidgpu::output_is_avi(job->output_path);
+  auto kill_video_proc = [&]() {
+#ifdef _WIN32
+    if (video_proc)
+      TerminateProcess(video_proc, 1);
+#endif
+  };
   auto close_in = [&]() {
     if (!in)
       return;
+#ifdef _WIN32
+    if (video_proc) {
+      std::fclose(in);
+      WaitForSingleObject(video_proc, 2000);
+      CloseHandle(video_proc);
+      video_proc = nullptr;
+      in = nullptr;
+      return;
+    }
+#endif
     if (pipe_in)
       XVID_PCLOSE(in);
     else
@@ -454,6 +845,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
 
   char peek[16] = {};
   const size_t npeek = std::fread(peek, 1, 9, in);
+  SourceProbe probed;
   if (npeek == 9 && std::memcmp(peek, "YUV4MPEG2", 9) == 0) {
     std::rewind(in);
     unsigned w = 0, h = 0, fn = 25, fd = 1;
@@ -477,13 +869,20 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     std::fclose(in);
     in = nullptr;
     emit_log(job, "input is a container — decoding via ffmpeg (I420 / Y4M pipe)");
+    probed = probe_source(job->input_path);
+    const bool downscale = p.width >= 16 && p.height >= 16 &&
+                           (probed.width == 0 || probed.width > p.width || probed.height > p.height);
     const bool want_nvdec = std::getenv("XVIDGPU_CPU_DECODE") == nullptr;
     pipe_in = true;
     unsigned w = 0, h = 0, fn = 25, fd = 1;
     bool nvdec = false;
     if (want_nvdec) {
       in = open_ffmpeg_y4m(job->input_path, p.width, p.height,
-                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, true);
+                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, true, downscale
+#ifdef _WIN32
+                             , &video_proc
+#endif
+                             );
       if (in && parse_y4m_header(in, &w, &h, &fn, &fd) == 0)
         nvdec = true;
       else
@@ -491,7 +890,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     }
     if (!nvdec) {
       in = open_ffmpeg_y4m(job->input_path, p.width, p.height,
-                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, false);
+                             user_fps ? p.fps_num : 0, user_fps ? p.fps_den : 0, false, downscale
+#ifdef _WIN32
+                             , &video_proc
+#endif
+                             );
       if (!in) {
         emit_log(job, "ffmpeg not found or failed to start. Need Y4M/YUV or ffmpeg in PATH.");
         return -12;
@@ -501,9 +904,9 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
         close_in();
         return -4;
       }
-      emit_log(job, "decode: CPU ffmpeg (libavcodec + bicubic)");
+      emit_log(job, "decode: CPU ffmpeg (libavcodec + lanczos)");
     } else {
-      emit_log(job, "decode: NVDEC + scale_cuda bilinear (Video Decode), encode stays CUDA ME not NVENC");
+      emit_log(job, "decode: NVDEC + scale_cuda + detail restore (Video Decode), encode stays CUDA ME not NVENC");
     }
     p.width = w;
     p.height = h;
@@ -530,17 +933,25 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   }
 
   const bool want_audio = want_avi && pipe_in &&
-                          std::getenv("XVIDGPU_NO_AUDIO") == nullptr &&
-                          source_has_audio(job->input_path);
+                          std::getenv("XVIDGPU_NO_AUDIO") == nullptr && probed.audio;
+  bool parallel_audio = false;
   std::string tmp_video;
+  std::string app_name;
   const char *avi_path = job->output_path;
   if (want_audio) {
-    tmp_video = sibling_tmp_avi(job->output_path);
-    avi_path = tmp_video.c_str();
-    emit_log(job, "audio: after video, ffmpeg muxes MP3 192 kbps 48 kHz; video is stream-copied");
+    parallel_audio = audio.start(job->input_path);
+    if (parallel_audio) {
+      app_name = std::string("xvidgpu ") + xvidgpu_version();
+      emit_log(job, "audio: MP3 192 kbps 48 kHz encodes while video renders");
+    } else {
+      tmp_video = sibling_tmp_avi(job->output_path);
+      avi_path = tmp_video.c_str();
+      emit_log(job, "audio: after video, ffmpeg muxes MP3 192 kbps 48 kHz; video is stream-copied");
+    }
   }
 
-  if (want_avi && !avi.open(avi_path, p.width, p.height, p.fps_num, p.fps_den)) {
+  if (want_avi && !avi.open(avi_path, p.width, p.height, p.fps_num, p.fps_den, parallel_audio,
+                            app_name.empty() ? nullptr : app_name.c_str())) {
     close_in();
     return -3;
   }
@@ -556,7 +967,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   const size_t ysz = (size_t)p.width * p.height;
   const size_t uvsz = ysz / 4;
   const size_t framesz = ysz + 2 * uvsz;
-  std::vector<unsigned char> yuv(framesz), yuv_next(framesz);
+  std::vector<unsigned char> yuv(framesz);
   auto read_into = [&](unsigned char *dst) -> int {
     if (y4m)
       return read_y4m_frame(in, dst, framesz);
@@ -574,17 +985,39 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   emit_log(job, line);
   std::snprintf(line, sizeof(line),
                 "video encoder: libxvidgpu %s (own MPEG-4 Part 2 encoder, ME on %s). "
-                "ffmpeg only decodes the input and muxes audio.",
+                "ffmpeg decodes the input; MP3 is encoded in parallel and muxed here.",
                 xvidgpu_version(), std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA");
   emit_log(job, line);
 
   unsigned total = job->frames;
   if (total == 0 && !pipe_in)
     total = y4m ? count_y4m_frames(in, framesz) : count_raw_frames(in, framesz);
-  if (total == 0 && pipe_in)
-    total = probe_duration_frames(job->input_path, p.fps_num, p.fps_den);
+  if (total == 0 && pipe_in && probed.duration > 0)
+    total = (unsigned)(probed.duration * (double)p.fps_num / (double)(p.fps_den ? p.fps_den : 1) + 0.5);
   if (want_avi && total)
     avi.reserve_frames(total);
+  static constexpr int kAhead = 8;
+  struct Ahead {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<unsigned char> slot[kAhead];
+    int n = 0;
+    int r = 0;
+    int w = 0;
+    bool quit = false;
+    bool eof = false;
+    int eof_rd = 1;
+  } ahead;
+  for (auto &s : ahead.slot)
+    s.resize(framesz);
+  const bool use_pin = std::getenv("XVIDGPU_NO_PIN") == nullptr;
+  xvidgpu::warm_pic_pool(enc, use_pin);
+  if (use_pin) {
+    xvidgpu::pin_frame(enc, yuv.data(), framesz);
+    for (auto &s : ahead.slot)
+      xvidgpu::pin_frame(enc, s.data(), s.size());
+  }
+
   unsigned long long bytes_out = 0;
   unsigned encoded = 0;
   const auto t0 = std::chrono::steady_clock::now();
@@ -605,48 +1038,37 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return -7;
   }
 
-  struct Ahead {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::vector<unsigned char> slot[4];
-    int n = 0;
-    int r = 0;
-    int w = 0;
-    bool quit = false;
-    bool eof = false;
-    int eof_rd = 1;
-  } ahead;
-  for (auto &s : ahead.slot)
-    s.resize(framesz);
   std::thread pre([&] {
     for (;;) {
       int idx = 0;
       {
         std::unique_lock<std::mutex> lk(ahead.mu);
-        ahead.cv.wait(lk, [&] { return ahead.quit || ahead.n < 4; });
+        ahead.cv.wait(lk, [&] { return ahead.quit || ahead.n < kAhead; });
         if (ahead.quit)
           return;
         idx = ahead.w;
       }
       const int rd = read_into(ahead.slot[idx].data());
       std::lock_guard<std::mutex> lk(ahead.mu);
+      if (ahead.quit) {
+        ahead.cv.notify_all();
+        return;
+      }
       if (rd != 0) {
         ahead.eof = true;
         ahead.eof_rd = rd;
         ahead.cv.notify_all();
         return;
       }
-      if (rd == 0) {
-        xvidgpu_frame hf = {};
-        hf.y = ahead.slot[idx].data();
-        hf.u = hf.y + ysz;
-        hf.v = hf.u + uvsz;
-        hf.stride_y = (int)p.width;
-        hf.stride_u = (int)(p.width / 2);
-        hf.stride_v = hf.stride_u;
-        xvidgpu_hint_next_frame(enc, &hf);
-      }
-      ahead.w = (ahead.w + 1) % 4;
+      xvidgpu_frame hf = {};
+      hf.y = ahead.slot[idx].data();
+      hf.u = hf.y + ysz;
+      hf.v = hf.u + uvsz;
+      hf.stride_y = (int)p.width;
+      hf.stride_u = (int)(p.width / 2);
+      hf.stride_v = hf.stride_u;
+      xvidgpu_hint_next_frame(enc, &hf);
+      ahead.w = (ahead.w + 1) % kAhead;
       ahead.n++;
       ahead.cv.notify_all();
     }
@@ -660,7 +1082,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       return false;
     }
     const int idx = ahead.r;
-    ahead.r = (ahead.r + 1) % 4;
+    ahead.r = (ahead.r + 1) % kAhead;
     ahead.n--;
     yuv.swap(ahead.slot[idx]);
     lk.unlock();
@@ -669,10 +1091,14 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return true;
   };
   auto stop_pre = [&]() {
+    bool at_eof = false;
     {
       std::lock_guard<std::mutex> lk(ahead.mu);
+      at_eof = ahead.eof;
       ahead.quit = true;
     }
+    if (!at_eof)
+      kill_video_proc();
     ahead.cv.notify_all();
     if (pre.joinable())
       pre.join();
@@ -713,6 +1139,8 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       bytes_out += chunk.size;
     }
     encoded++;
+    if (parallel_audio)
+      audio.drain(avi, encoded, p.fps_num, p.fps_den, false);
 
     const auto now = std::chrono::steady_clock::now();
     const double elapsed = std::chrono::duration<double>(now - t0).count();
@@ -779,29 +1207,48 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   xvidgpu_encoder_destroy(enc);
   close_in();
   if (out) std::fclose(out);
+
+  if (encoded == 0) {
+    if (want_avi)
+      avi.close();
+    return -10;
+  }
+
+  if (parallel_audio) {
+    audio.join_natural();
+    audio.drain(avi, encoded, p.fps_num, p.fps_den, true);
+    if (audio.written() > 0 && !audio.failed())
+      emit_log(job, "audio: muxed MP3 192 kbps 48 kHz");
+    else
+      emit_log(job, "audio mux failed — video is in the AVI, audio track is empty");
+  }
+
   if (want_avi && !avi.close())
     return -11;
 
-  if (encoded == 0)
-    return -10;
-
-  if (want_audio && stop_requested(job)) {
-    std::remove(tmp_video.c_str());
+  if (want_audio && !parallel_audio && stop_requested(job)) {
+    if (!tmp_video.empty())
+      std::remove(tmp_video.c_str());
+    std::remove(job->output_path);
     emit_log(job, "stopped by user before audio mux, partial output removed");
     return XVIDGPU_STOPPED;
   }
-  if (want_audio) {
+  if (want_audio && !parallel_audio) {
     if (mux_mp3_192(tmp_video.c_str(), job->input_path, job->output_path, p.fps_num, p.fps_den)) {
       std::remove(tmp_video.c_str());
-      const unsigned long long total = file_size_bytes(job->output_path);
-      if (total)
-        bytes_out = total;
+      const unsigned long long total_bytes = file_size_bytes(job->output_path);
+      if (total_bytes)
+        bytes_out = total_bytes;
       emit_log(job, "audio: muxed MP3 192 kbps 48 kHz");
     } else {
       emit_log(job, "audio mux failed — leaving video-only AVI");
       std::remove(job->output_path);
       std::rename(tmp_video.c_str(), job->output_path);
     }
+  } else if (parallel_audio) {
+    const unsigned long long total_bytes = file_size_bytes(job->output_path);
+    if (total_bytes)
+      bytes_out = total_bytes;
   }
 
   const auto now = std::chrono::steady_clock::now();

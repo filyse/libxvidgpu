@@ -10,15 +10,20 @@ namespace xvidgpu {
 /** Minimal RIFF AVI mux for one MPEG-4 Part 2 video stream (FourCC XVID). */
 class AviWriter {
  public:
+  /* with_audio: second strl, CBR MP3 192 kbps 48 kHz stereo, chunks "01wb".
+   * app is the INFO/ISFT string (MediaInfo "Writing application"), audio files only. */
   bool open(const char *path, unsigned width, unsigned height,
-            unsigned fps_num, unsigned fps_den);
+            unsigned fps_num, unsigned fps_den, bool with_audio = false,
+            const char *app = nullptr);
   void reserve_frames(unsigned n);
   bool write_sample(const unsigned char *data, unsigned size, int keyframe);
+  bool write_audio(const unsigned char *data, unsigned size);
   bool close();
   ~AviWriter() { close(); }
 
  private:
   struct IndexEnt {
+    char id[4];
     std::uint32_t flags;
     std::uint32_t offset;
     std::uint32_t size;
@@ -31,10 +36,14 @@ class AviWriter {
   long strl_size_pos_ = 0;
   long avih_pos_ = 0;
   long strh_pos_ = 0;
+  long audio_strh_pos_ = 0;
   long movi_size_pos_ = 0;
   long movi_fourcc_pos_ = 0;
   unsigned nframes_ = 0;
+  unsigned n_audio_ = 0;
+  unsigned audio_bytes_ = 0;
   unsigned max_chunk_ = 0;
+  unsigned nstreams_ = 1;
   std::vector<IndexEnt> index_;
 
   static void put_u16(FILE *fp, std::uint16_t v);

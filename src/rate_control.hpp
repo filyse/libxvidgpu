@@ -31,7 +31,7 @@ struct RateControl {
   /* 0 = constant bits per window; >0 = bits follow (complexity / mean complexity)^qcomp.
    * 0.6 cut the VMAF BD-rate gap to 2-pass xvid_encraw on a 4 min episode cut from +17% to
    * +5%; constant rate starves hard scenes and the easy scene after them. */
-  double qcomp = 0.6;
+  double qcomp = 0.55;
   double cplx_sum = 0.0, prior_cplx = 0.0;
   int cplx_n = 0;
   int long_window = 1500;

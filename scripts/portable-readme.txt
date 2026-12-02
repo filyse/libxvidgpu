@@ -1,10 +1,10 @@
-xvidgpu 0.15.3 — portable (Windows x64)
+xvidgpu 0.36.2 — portable (Windows x64)
 
 Что внутри
   xvidgpuGUI.exe   окно: вход, AVI, прогресс
   xvidgpuC.exe     CLI как NVEncC
   xvidgpu.dll      кодер MPEG-4 Part 2 (XviD)
-  ffmpeg/ffprobe   декод контейнера (NVDEC если есть драйвер) и mux MP3
+  ffmpeg/ffprobe   декод контейнера (NVDEC если есть драйвер) и MP3 192 kbps параллельно с видео
 
 Запуск
   Скопируй всю папку целиком. Не отделяй exe от dll.
@@ -19,4 +19,4 @@ xvidgpu 0.15.3 — portable (Windows x64)
   CUDA Toolkit и Visual Studio на целевой машине не нужны.
   NVENC не используется: в диспетчере Video Encode = 0% — так и должно быть.
 
-На 720x400 / 1500 kbps полный ролик держит около 590–600 fps.
+Контейнер 1080p в 720x400 / 1500 kbps с параллельным MP3 держит около 970+ fps.

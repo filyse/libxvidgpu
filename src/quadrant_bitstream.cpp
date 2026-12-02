@@ -5,10 +5,50 @@
 
 namespace xvidgpu {
 
-void BitstreamWriter::put_bits1() { put_bits(1, 1); }
-void BitstreamWriter::put_bits0() { put_bits(1, 0); }
+void BitstreamWriter::pull_slow() {
+  if (acc_n_ != 0 || buf_.empty() || bit_pos_ == 8)
+    return;
+  if (bit_pos_ == 0) {
+    buf_.pop_back();
+    bit_pos_ = buf_.empty() ? 0 : 8;
+    return;
+  }
+  const int nbits = (int)bit_pos_;
+  acc_ = (uint64_t)buf_.back() >> (8 - nbits);
+  acc_n_ = nbits;
+  buf_.pop_back();
+  bit_pos_ = buf_.empty() ? 0 : 8;
+}
+
+void BitstreamWriter::spill32() {
+  do {
+    acc_n_ -= 32;
+    const unsigned w = (unsigned)(acc_ >> acc_n_);
+    acc_ &= acc_n_ ? ((1ull << acc_n_) - 1ull) : 0ull;
+    const size_t pos = buf_.size();
+    buf_.resize(pos + 4);
+    unsigned char *d = buf_.data() + pos;
+    d[0] = (unsigned char)(w >> 24);
+    d[1] = (unsigned char)(w >> 16);
+    d[2] = (unsigned char)(w >> 8);
+    d[3] = (unsigned char)w;
+  } while (acc_n_ >= 32);
+  /* An exact multiple of 8 bits closes the last byte. bit_pos 0 would make the
+   * next pull_slow() drop that byte. */
+  if (acc_n_ == 0 && !buf_.empty())
+    bit_pos_ = 8;
+}
+
+void BitstreamWriter::put_zeros_slow(int k) {
+  while (k > 0) {
+    const int step = k > 32 ? 32 : k;
+    put_bits(step, 0);
+    k -= step;
+  }
+}
 
 void BitstreamWriter::byte_align() {
+  commit();
   /* When bit_pos_ == 8 we are already at byte boundary (past last byte); do not push padding. */
   if (bit_pos_ != 0) {
     if (bit_pos_ != 8)
@@ -18,6 +58,7 @@ void BitstreamWriter::byte_align() {
 }
 
 void BitstreamWriter::start_new_byte() {
+  commit();
   /* When bit_pos_ == 8 we are already at byte boundary; do not push (same as byte_align). */
   if (bit_pos_ != 0) {
     if (bit_pos_ != 8)
@@ -29,6 +70,7 @@ void BitstreamWriter::start_new_byte() {
 }
 
 void BitstreamWriter::put_bit_in_lsb(unsigned int bit) {
+  commit();
   if (buf_.empty()) return;
   buf_.back() = (unsigned char)((buf_.back() & 0xFE) | (bit & 1));
   bit_pos_ = 8;
@@ -49,6 +91,7 @@ void BitstreamWriter::put_byte(unsigned char b) {
 }
 
 void BitstreamWriter::push_byte(unsigned char b) {
+  commit();
   buf_.push_back(b);
 }
 
@@ -64,6 +107,8 @@ void BitstreamWriter::put_sbits(int n, int value) {
 }
 
 void BitstreamWriter::append(const BitstreamWriter &o) {
+  commit();
+  o.commit();
   if (o.buf_.empty())
     return;
   const bool aligned = buf_.empty() || bit_pos_ == 8;
