@@ -4,6 +4,8 @@
 
 Версия **0.36.2** (2026-12-02). Лицензия [MIT](LICENSE).
 
+Файлы `src/idct_xvid.cpp` и `gpu/cuda/idct_dev.cuh` — [LGPL-2.1-or-later](LICENSES/LGPL-2.1.txt); остальное — MIT. Подробности: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Зачем это
 
 Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME, RD/DCT inter, chroma и recon P-VOP на CUDA, VLC на CPU.

@@ -1,4 +1,26 @@
-/* Walken IDCT — same reconstruction as ffmpeg libavcodec/xvididct.c */
+/*
+ * Walken IDCT — same reconstruction as FFmpeg libavcodec/xvididct.c
+ *
+ * Copyright (C) 2006-2011 Xvid Solutions GmbH
+ *
+ * This file is derived from FFmpeg (libavcodec/xvididct.c) and has been
+ * modified for libxvidgpu.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this software; see LICENSES/LGPL-2.1.txt.
+ * If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Original note from FFmpeg:
+ * Alternative IDCT implementation for decoding compatibility.
+ * @author Skal
+ * @note This C version is not the original IDCT, but a modified one that
+ * yields the same error profile as the MMX/MMXEXT/SSE2 versions.
+ */
 #include "idct_xvid.hpp"
 
 namespace xvidgpu {
