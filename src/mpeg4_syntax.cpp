@@ -310,22 +310,33 @@ void write_mb_skip(BitstreamWriter &bs) {
   bs.put_bits(1, 1);
 }
 
-void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy) {
+// A skipped MB carries the previous quantizer. The two-bit delta is sent
+// immediately after CBPY only for INTER_Q or INTRA_Q.
+static void write_dquant(BitstreamWriter &bs, int delta) {
+  if (delta)
+    bs.put_bits(2, (delta > 0 ? 2 : 0) | (delta == 2 || delta == -2));
+}
+
+void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta) {
   cbpc &= 3;
   cbpy &= 15;
   bs.put_bits(1, 0);          /* COD = coded */
+  if (delta) cbpc += 8;
   bs.put_bits(k_inter_MCBPC_bits[cbpc], k_inter_MCBPC_code[cbpc]);
   int cbpy_code = cbpy ^ 0xF;
   bs.put_bits(k_cbpy_tab[cbpy_code][1], k_cbpy_tab[cbpy_code][0]);
+  write_dquant(bs, delta);
 }
 
-void write_mb_p_intra_header(BitstreamWriter &bs, int cbpc, int cbpy) {
+void write_mb_p_intra_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta) {
   cbpc &= 3;
   cbpy &= 15;
   bs.put_bits(1, 0);          /* COD = coded */
+  if (delta) cbpc += 8;
   bs.put_bits(k_inter_MCBPC_bits[4 + cbpc], k_inter_MCBPC_code[4 + cbpc]);
   bs.put_bits(1, 0);          /* ac_pred_flag */
   bs.put_bits(k_cbpy_tab[cbpy][1], k_cbpy_tab[cbpy][0]);
+  write_dquant(bs, delta);
 }
 
 static int sign_extend(int val, int bits) {

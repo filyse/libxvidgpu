@@ -995,6 +995,31 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       classes |= __shfl_sync(0xffffffffu, cls, b * 8) << (2 * b);
   }
   const int sad_limit = (mv && sad) ? sad[mvi] + 16 * q : 0x7fffffff;
+  // Adaptive quantization is shared by all inter modes of this 16x16 MB.
+  // Reserve one finer step for moving gradients. Dense detail can mask
+  // a coarser step, but an isolated high-contrast contour cannot.
+  const int frame_q = q;
+  if (motion_quality && sad && q >= 5 && q < 31 && sad[mvi] > 64 * q) {
+    const int i = tid * 8;
+    const unsigned a = load4(sCurY + i), b = load4(sCurY + i + 4);
+    // Sum horizontal and vertical differences of adjacent pixel pairs.
+    int activity = __vsadu4(a, __byte_perm(a, a, 0x2301)) +
+                   __vsadu4(b, __byte_perm(b, b, 0x2301)) +
+                   __vsadu4(a, load4(sCurY + (i ^ 16))) +
+                   __vsadu4(b, load4(sCurY + (i ^ 16) + 4));
+    for (int step = 16; step; step >>= 1)
+      activity += __shfl_xor_sync(0xffffffffu, activity, step);
+    int flat = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const int cls = (classes >> (2 * b)) & 3;
+      flat += cls == SMOOTH || cls == SHADOW;
+    }
+    if (flat >= 2 && activity < 512 * 5 && sad[mvi] > 100 * frame_q)
+      --q;
+    else if (!flat && activity > 512 * 23 && sad[mvi] > 240 * frame_q)
+      ++q;
+  }
   for (int k = 0; k < nper; k++) {
     const int mvx = (k < 3) ? sCandX[k] : dx[mvi * nper + k];
     const int mvy = (k < 3) ? sCandY[k] : dy[mvi * nper + k];
@@ -1195,7 +1220,9 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       const int idx = mvi * nper + k;
       dist[idx] = sDist;
       bits[idx] = sBits;
-      cbp_out[idx] = sCbp;
+      // Bits 0..5 are always the CBP. Upper bits carry an optional
+      // absolute quantizer from RD through selection to reconstruction.
+      cbp_out[idx] = sCbp | (q != frame_q ? q << 6 : 0);
     }
   }
 }
@@ -1238,7 +1265,7 @@ __global__ void p_select_kernel(int cols, int rows, const int *mv, const float *
     d.intra = intra[i];
     #pragma unroll
     for (int k = 0; k < 3; ++k) {
-      const int j = 3 * i + k, c = cbp[j];
+      const int j = 3 * i + k, c = cbp[j] & 63;
       d.dist[k] = dist[j];
       d.rate[k] = bits[j] < 0 ? -1 : ((bits[j] + kPHeader[c]) << 6) | c;
     }
@@ -1291,12 +1318,14 @@ __global__ void p_select_kernel(int cols, int rows, const int *mv, const float *
   int *vectors = reinterpret_cast<int *>(recon + ((count + 3) & ~3));
   int *patterns = vectors + 2 * count;
   for (int i = y; i < count; i += blockDim.x) {
-    const PChoice p = data[i].result;
+    PChoice p = data[i].result;
     const bool inter = p.best != 3 && (p.dx || p.dy || p.cbp);
     which[i] = inter ? p.best : -1;
     recon[i] = p.best == 3 ? 1 : (inter ? 2 : 0);
     vectors[2 * i] = p.dx;
     vectors[2 * i + 1] = p.dy;
+    if (inter)
+      p.cbp = cbp[3 * i + p.best];
     patterns[i] = p.cbp;
     out[i] = p;
   }
@@ -1600,7 +1629,9 @@ __global__ void recon_kernel(const unsigned char *__restrict__ ref_y,
     mc_plane(pv, 8, 8, ref_v, cw, cw, h >> 1, x0 >> 1, y0 >> 1, uvdxy & 1, (uvdxy >> 1) & 1, tid);
   }
   __syncthreads();
-  const int blocks = (knd == 0) ? 0 : cbp[mvi];
+  const int blocks = (knd == 0) ? 0 : cbp[mvi] & 63;
+  if (knd == 2 && (cbp[mvi] >> 6))
+    q = cbp[mvi] >> 6;
   const int islot = (knd == 1 && intra_slot) ? intra_slot[mvi] : -1;
   for (int b = 0; b < 6; b++) {
     const bool coded = knd == 1 || (knd != 0 && ((blocks >> (5 - b)) & 1));

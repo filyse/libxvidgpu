@@ -23,7 +23,7 @@ struct GpuBuffer {
 /** Host VLC and device reconstruction share the winning P mode. */
 struct PChoice {
   short dx, dy, px, py;
-  int best, cbp;
+  int best, cbp;  // low six bits: pattern, upper bits: optional inter quantizer
 };
 
 /** GPU engine abstraction: init, buffers, kernels (ME, DCT). */

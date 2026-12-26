@@ -2,7 +2,7 @@
 
 Программный кодер **MPEG-4 Part 2 (XviD)** с CUDA motion estimation. Выход — AVI FourCC `XVID`, который читают обычные плееры и ffmpeg. NVENC этот формат не кодирует ([ADR-0001](docs/adr/0001-software-gpu-mpeg4-not-nvenc.md)).
 
-**0.42.0 для Windows x64** · [Опубликованная версия 0.41.0](https://github.com/filyse/libxvidgpu/releases/tag/v0.41.0) · [Спецификация](docs/SPEC.md) · [Изменения 0.42.0](docs/releases/v0.42.0.md) · [Замеры](docs/STATUS.md)
+**0.43.0 для Windows x64** · [Опубликованная версия 0.41.0](https://github.com/filyse/libxvidgpu/releases/tag/v0.41.0) · [Спецификация](docs/SPEC.md) · [Изменения режима качества](docs/SPEC.md#изменения-режима-качества) · [Замеры](docs/STATUS.md)
 
 Для 1080p → 720×400 в GUI оставьте **«Чище движение»** включённым и **fps = 0**. При уменьшении кадра встроенный CUDA-фильтр применяет Lanczos3 к яркости и регулирует резкость по окрестности 5×5. В журнале появится `CUDA Lanczos3 Y`. При быстром изменении яркости фильтр локально ослабляет усиление деталей. Снимите флажок для базового режима. В CLI качество включается через `--motion-quality`.
 
@@ -14,7 +14,7 @@ CUDA повторно использует кадры после масштаб�
 
 Аппаратные блоки NVIDIA/AMD/Intel умеют H.264, HEVC, AV1. MPEG-4 Part 2 в них нет. «XviD на GPU» — свой кодер: ME, RD/DCT inter, chroma и recon P-VOP на CUDA, VLC на CPU.
 
-## Что умеет 0.42.0
+## Что умеет 0.43.0
 
 - I-VOP / P-VOP / B-VOP (`--bframes` — максимум B подряд, по умолчанию 2; `0` = IPPP). Число B адаптивное: на резком движении кадр идёт как P, как в XviD. На CUDA вынесены ME, chroma refine, оценка кандидатов `direct`/`bi` и 6-варповый MC + DCT + quant B-VOP (на Y4M 720×400 — **1815–1851 fps** против ~1399 fps на CPU B-VOP; `XVIDGPU_CPU_BVOP=1` возвращает CPU trellis).
 - Контейнер декодируется внутри процесса с гибридным распределением закрытых GOP между NVDEC и CPU. Звук MP3 192 кбит/с пишется в AVI параллельно с видео. Для внешнего FFmpeg предусмотрен `XVIDGPU_FFMPEG_PIPE=1`.
