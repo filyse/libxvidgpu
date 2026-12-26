@@ -921,6 +921,77 @@ __device__ __forceinline__ void tail_rd(const float *dct, int *lev, float *err, 
   __syncwarp();
 }
 
+// INTER4V 8x8 P motion search. One lane per row in each block.
+__device__ __forceinline__ int chroma4(int v) {
+  const int t = v & 15;
+  return (v >> 3) + ((t >= 3 && t <= 7) || t >= 14);
+}
+
+__device__ void predict_4mv(unsigned char *py, unsigned char *pu, unsigned char *pv,
+                      const unsigned char *ref, const unsigned char *u, const unsigned char *v,
+                      int w, int h, int bx, int by, const int *vectors) {
+  const int lane = threadIdx.x;
+  const int blk = lane / 8, row = lane & 7;
+  const int dx = vectors[2 * blk], dy = vectors[2 * blk + 1];
+  const int y = row + 8 * (blk / 2), x = 8 * (blk & 1);
+  for (int i = 0; i < 8; i++)
+    py[y * 16 + x + i] = hp_sample(ref,w,w,h,bx+x+i+(dx>>1),by+y+(dy>>1),dx&1,dy&1);
+  const int cx = chroma4(vectors[0]+vectors[2]+vectors[4]+vectors[6]);
+  const int cy = chroma4(vectors[1]+vectors[3]+vectors[5]+vectors[7]);
+  for (int i = lane; i < 64; i += 32) {
+    const int xx = bx/2 + (i&7) + (cx>>1), yy = by/2 + (i>>3) + (cy>>1);
+    pu[i] = hp_sample(u,w/2,w/2,h/2,xx,yy,cx&1,cy&1);
+    pv[i] = hp_sample(v,w/2,w/2,h/2,xx,yy,cx&1,cy&1);
+  }
+}
+
+__device__ void search_4mv(const unsigned char *cur, const unsigned char *ref,
+                          int w, int h, int bx, int by, int dx, int dy, int *vec, int q) {
+  const int lane = threadIdx.x;
+  const int blk = lane / 8, row = lane & 7;
+  const int y = row + 8 * (blk / 2), x = 8 * (blk & 1);
+  int best = 0x7fffffff, px = dx, py = dy;
+  // Two independent 3x3 passes per block: full-pel and half-pel.
+  // Keep the centre of each search fixed until all nine probes finish.
+  for (int step = 2; step; step >>= 1) {
+    const int sx = px, sy = py;
+    for (int k = 0; k < 9; k++) {
+      const int tx = sx + (k%3-1)*step, ty = sy + (k/3-1)*step;
+      int cost = 0;
+      const int x0 = bx + x + (tx >> 1), y0 = by + y + (ty >> 1);
+      const int hx = tx & 1, hy = ty & 1;
+      if (x0 >= 0 && x0 + 8 + hx <= w && y0 >= 0 && y0 + hy < h) {
+#pragma unroll
+        for (int i = 0; i < 8; i += 4) {
+          const unsigned char *p = ref + y0 * w + x0 + i;
+          unsigned word = load4(p);
+          if (hx && hy)
+            word = qavg4(word, load4(p + 1), load4(p + w), load4(p + w + 1));
+          else if (hx || hy)
+            word = uavg2(word, load4(p + (hx ? 1 : w)));
+          cost += __vsadu4(load4(cur + y * 16 + x + i), word);
+        }
+      } else {
+        for (int i = 0; i < 8; i++)
+          cost += abs((int)cur[y * 16 + x + i] - hp_sample(ref, w, w, h, x0 + i, y0, hx, hy));
+      }
+      for (int j = 4; j; j >>= 1)
+        cost += __shfl_xor_sync(0xffffffffu,cost,j);
+      cost += (abs(tx - dx) + abs(ty - dy)) * q;
+      if (cost < best) {
+        best = cost;
+        px = tx;
+        py = ty;
+      }
+    }
+  }
+  if (!row) {
+    vec[blk * 2] = px;
+    vec[blk * 2 + 1] = py;
+  }
+  __syncwarp();
+}
+
 __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
                               const unsigned char *__restrict__ ref_y,
                               const unsigned char *__restrict__ cur_u,
@@ -931,8 +1002,7 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
                               const int *__restrict__ mv, const int *__restrict__ sad, int nper,
                               int q, float *__restrict__ dct, short *__restrict__ levels,
                               float *__restrict__ dist, int *__restrict__ bits,
-                              int *__restrict__ cbp_out, bool motion_quality) {
-  (void)dct;
+                              int *__restrict__ cbp_out, bool motion_quality, bool split) {
   const int mvi = (int)blockIdx.x;
   const int nmb = (w >> 4) * (h >> 4);
   if (mvi >= nmb)
@@ -1023,76 +1093,85 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
   for (int k = 0; k < nper; k++) {
     const int mvx = (k < 3) ? sCandX[k] : dx[mvi * nper + k];
     const int mvy = (k < 3) ? sCandY[k] : dy[mvi * nper + k];
-    if (mvx == 32767) {
-      if (tid == 0) {
-        const int idx = mvi * nper + k;
-        dist[idx] = 0.f;
-        bits[idx] = -1;
-        cbp_out[idx] = 0;
-      }
-      continue;
-    }
-    const int hx = mvx & 1, hy = mvy & 1;
-    const int x0 = bx + (mvx >> 1), y0 = by + (mvy >> 1);
-    const int uvdxy = (((mvy & 1) << 1) | (mvx & 1)) | (mvy & 2) | ((mvx & 2) >> 1);
-    const int uhx = uvdxy & 1, uhy = (uvdxy >> 1) & 1;
-    const int uvx = x0 >> 1, uvy = y0 >> 1;
-    const bool y_in = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
-    if (y_in) {
-      for (int word = tid; word < 64; word += 32) {
-        const int y = word >> 2;
-        const int x = (word & 3) * 4;
-        const unsigned char *p = ref_y + (y0 + y) * stride + x0 + x;
-        unsigned v;
-        if (!hx && !hy)
-          v = load4(p);
-        else if (hx && !hy)
-          v = uavg2(load4(p), load4(p + 1));
-        else if (!hx && hy)
-          v = uavg2(load4(p), load4(p + stride));
-        else
-          v = qavg4(load4(p), load4(p + 1), load4(p + stride), load4(p + stride + 1));
-        sPredY[y * 16 + x] = (unsigned char)v;
-        sPredY[y * 16 + x + 1] = (unsigned char)(v >> 8);
-        sPredY[y * 16 + x + 2] = (unsigned char)(v >> 16);
-        sPredY[y * 16 + x + 3] = (unsigned char)(v >> 24);
-      }
-    } else if (tid < 16) {
-      for (int y = 0; y < 16; y++)
-        sPredY[y * 16 + tid] =
-            (unsigned char)hp_sample(ref_y, stride, w, h, x0 + tid, y0 + y, hx, hy);
-    }
-    const bool c_in = uvx >= 0 && uvy >= 0 && uvx + 8 + uhx <= cw && uvy + 8 + uhy <= ch;
-    if (c_in) {
-      for (int word = tid; word < 16; word += 32) {
-        const int y = word >> 1;
-        const int x = (word & 1) * 4;
-        const unsigned char *pu = ref_u + (uvy + y) * cw + uvx + x;
-        const unsigned char *pv = ref_v + (uvy + y) * cw + uvx + x;
-        auto samp4 = [&](const unsigned char *p) -> unsigned {
-          if (!uhx && !uhy)
-            return load4(p);
-          if (uhx && !uhy)
-            return uavg2(load4(p), load4(p + 1));
-          if (!uhx && uhy)
-            return uavg2(load4(p), load4(p + cw));
-          return qavg4(load4(p), load4(p + 1), load4(p + cw), load4(p + cw + 1));
-        };
-        const unsigned vu = samp4(pu), vv = samp4(pv);
-        const int i = y * 8 + x;
-        sPredU[i] = (unsigned char)vu;
-        sPredU[i + 1] = (unsigned char)(vu >> 8);
-        sPredU[i + 2] = (unsigned char)(vu >> 16);
-        sPredU[i + 3] = (unsigned char)(vu >> 24);
-        sPredV[i] = (unsigned char)vv;
-        sPredV[i + 1] = (unsigned char)(vv >> 8);
-        sPredV[i + 2] = (unsigned char)(vv >> 16);
-        sPredV[i + 3] = (unsigned char)(vv >> 24);
-      }
+    // In a P without intervening B pictures, candidate 2 can be a
+    // four-vector prediction. Keep ME and the zero candidate available.
+    const bool four = split && k == 2;
+    if (four && my && mx && mx + 1 < mb_w && sad[mvi] > q * 100) {
+      int *vec = reinterpret_cast<int *>(dct) + mvi * 8;
+      search_4mv(sCurY, ref_y, w, h, bx, by, sCandX[0], sCandY[0], vec, q);
+      predict_4mv(sPredY, sPredU, sPredV, ref_y, ref_u, ref_v, w, h, bx, by, vec);
     } else {
-      for (int i = tid; i < 64; i += 32) {
-        sPredU[i] = (unsigned char)hp_sample(ref_u, cw, cw, ch, uvx + (i & 7), uvy + (i >> 3), uhx, uhy);
-        sPredV[i] = (unsigned char)hp_sample(ref_v, cw, cw, ch, uvx + (i & 7), uvy + (i >> 3), uhx, uhy);
+      if (mvx == 32767 || four) {
+        if (tid == 0) {
+          const int idx = mvi * nper + k;
+          dist[idx] = 0.f;
+          bits[idx] = -1;
+          cbp_out[idx] = 0;
+        }
+        continue;
+      }
+      const int hx = mvx & 1, hy = mvy & 1;
+      const int x0 = bx + (mvx >> 1), y0 = by + (mvy >> 1);
+      const int uvdxy = (((mvy & 1) << 1) | (mvx & 1)) | (mvy & 2) | ((mvx & 2) >> 1);
+      const int uhx = uvdxy & 1, uhy = (uvdxy >> 1) & 1;
+      const int uvx = x0 >> 1, uvy = y0 >> 1;
+      const bool y_in = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
+      if (y_in) {
+        for (int word = tid; word < 64; word += 32) {
+          const int y = word >> 2;
+          const int x = (word & 3) * 4;
+          const unsigned char *p = ref_y + (y0 + y) * stride + x0 + x;
+          unsigned v;
+          if (!hx && !hy)
+            v = load4(p);
+          else if (hx && !hy)
+            v = uavg2(load4(p), load4(p + 1));
+          else if (!hx && hy)
+            v = uavg2(load4(p), load4(p + stride));
+          else
+            v = qavg4(load4(p), load4(p + 1), load4(p + stride), load4(p + stride + 1));
+          sPredY[y * 16 + x] = (unsigned char)v;
+          sPredY[y * 16 + x + 1] = (unsigned char)(v >> 8);
+          sPredY[y * 16 + x + 2] = (unsigned char)(v >> 16);
+          sPredY[y * 16 + x + 3] = (unsigned char)(v >> 24);
+        }
+      } else if (tid < 16) {
+        for (int y = 0; y < 16; y++)
+          sPredY[y * 16 + tid] =
+              (unsigned char)hp_sample(ref_y, stride, w, h, x0 + tid, y0 + y, hx, hy);
+      }
+      const bool c_in = uvx >= 0 && uvy >= 0 && uvx + 8 + uhx <= cw && uvy + 8 + uhy <= ch;
+      if (c_in) {
+        for (int word = tid; word < 16; word += 32) {
+          const int y = word >> 1;
+          const int x = (word & 1) * 4;
+          const unsigned char *pu = ref_u + (uvy + y) * cw + uvx + x;
+          const unsigned char *pv = ref_v + (uvy + y) * cw + uvx + x;
+          auto samp4 = [&](const unsigned char *p) -> unsigned {
+            if (!uhx && !uhy)
+              return load4(p);
+            if (uhx && !uhy)
+              return uavg2(load4(p), load4(p + 1));
+            if (!uhx && uhy)
+              return uavg2(load4(p), load4(p + cw));
+            return qavg4(load4(p), load4(p + 1), load4(p + cw), load4(p + cw + 1));
+          };
+          const unsigned vu = samp4(pu), vv = samp4(pv);
+          const int i = y * 8 + x;
+          sPredU[i] = (unsigned char)vu;
+          sPredU[i + 1] = (unsigned char)(vu >> 8);
+          sPredU[i + 2] = (unsigned char)(vu >> 16);
+          sPredU[i + 3] = (unsigned char)(vu >> 24);
+          sPredV[i] = (unsigned char)vv;
+          sPredV[i + 1] = (unsigned char)(vv >> 8);
+          sPredV[i + 2] = (unsigned char)(vv >> 16);
+          sPredV[i + 3] = (unsigned char)(vv >> 24);
+        }
+      } else {
+        for (int i = tid; i < 64; i += 32) {
+          sPredU[i] = (unsigned char)hp_sample(ref_u, cw, cw, ch, uvx + (i & 7), uvy + (i >> 3), uhx, uhy);
+          sPredV[i] = (unsigned char)hp_sample(ref_v, cw, cw, ch, uvx + (i & 7), uvy + (i >> 3), uhx, uhy);
+        }
       }
     }
     __syncthreads();
@@ -1475,10 +1554,10 @@ void launch_rd_inter(const unsigned char *cur_y, const unsigned char *ref_y,
                      const unsigned char *cur_v, const unsigned char *ref_v, int w, int h,
                      int stride, const int *dx, const int *dy, const int *mv, const int *sad,
                      int nmb, int nper, int q, float *dct, short *levels, float *dist, int *bits,
-                     int *cbp, cudaStream_t stream, bool motion_quality) {
+                     int *cbp, cudaStream_t stream, bool motion_quality, bool split) {
   rd_dct_kernel<<<nmb, 32, 0, stream>>>(cur_y, ref_y, cur_u, ref_u, cur_v, ref_v, w, h, stride,
                                         dx, dy, mv, sad, nper, q, dct, levels, dist, bits, cbp,
-                                        motion_quality);
+                                        motion_quality, split);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1604,7 +1683,8 @@ __global__ void recon_kernel(const unsigned char *__restrict__ ref_y,
                              unsigned char *__restrict__ dst_v, const unsigned char *__restrict__ kind,
                              const int *__restrict__ mv, const int *__restrict__ cbp,
                              const short *__restrict__ inter_coef, const short *__restrict__ intra_coef,
-                             const int *__restrict__ intra_slot, int q, int w, int h) {
+                             const int *__restrict__ intra_slot, int q, int w, int h,
+                             const int *split, const int *which) {
   const int mvi = (int)blockIdx.x;
   const int nmb = (w >> 4) * (h >> 4);
   if (mvi >= nmb)
@@ -1623,6 +1703,8 @@ __global__ void recon_kernel(const unsigned char *__restrict__ ref_y,
   __shared__ int col_mode;
   if (knd == 1) {
     /* intra: no prediction */
+  } else if (split && which[mvi] == 2) {
+    predict_4mv(py, pu, pv, ref_y, ref_u, ref_v, w, h, mx * 16, my * 16, split + 8 * mvi);
   } else {
     mc_plane(py, 16, 16, ref_y, w, w, h, x0, y0, dx & 1, dy & 1, tid);
     mc_plane(pu, 8, 8, ref_u, cw, cw, h >> 1, x0 >> 1, y0 >> 1, uvdxy & 1, (uvdxy >> 1) & 1, tid);
@@ -1738,9 +1820,9 @@ void launch_recon(const unsigned char *ref_y, const unsigned char *ref_u, const 
                   unsigned char *dst_y, unsigned char *dst_u, unsigned char *dst_v,
                   const unsigned char *kind, const int *mv, const int *cbp, const short *inter_coef,
                   const short *intra_coef, const int *intra_slot, int nmb, int q, int w, int h,
-                  cudaStream_t stream) {
+                  const int *split, const int *which, cudaStream_t stream) {
   recon_kernel<<<nmb, 32, 0, stream>>>(ref_y, ref_u, ref_v, dst_y, dst_u, dst_v, kind, mv, cbp,
-                                      inter_coef, intra_coef, intra_slot, q, w, h);
+                                      inter_coef, intra_coef, intra_slot, q, w, h, split, which);
   CHECK_CUDA(cudaGetLastError());
 }
 

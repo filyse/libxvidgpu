@@ -317,11 +317,12 @@ static void write_dquant(BitstreamWriter &bs, int delta) {
     bs.put_bits(2, (delta > 0 ? 2 : 0) | (delta == 2 || delta == -2));
 }
 
-void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta) {
+void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta, bool four) {
   cbpc &= 3;
   cbpy &= 15;
   bs.put_bits(1, 0);          /* COD = coded */
-  if (delta) cbpc += 8;
+  if (four) cbpc += 16;
+  else if (delta) cbpc += 8;
   bs.put_bits(k_inter_MCBPC_bits[cbpc], k_inter_MCBPC_code[cbpc]);
   int cbpy_code = cbpy ^ 0xF;
   bs.put_bits(k_cbpy_tab[cbpy_code][1], k_cbpy_tab[cbpy_code][0]);

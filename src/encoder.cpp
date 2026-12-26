@@ -196,6 +196,7 @@ struct EncoderImpl {
   std::vector<unsigned char> mb_kind, mb_q;
   std::vector<signed char> mb_dquant;
   std::vector<int> mb_dx, mb_dy, mb_px, mb_py, inter_of;
+  std::vector<int> mvd4;
   std::unique_ptr<GpuBuffer> gpu_coeff;
   std::unique_ptr<GpuBuffer> gpu_cur_y;
   std::unique_ptr<GpuBuffer> gpu_ref_y;
@@ -1666,7 +1667,37 @@ static void start_b_backward_one(EncoderImpl *impl, int i) {
     impl->b_gpu_both |= 1u << i;
 }
 
+// CPU reconstruction fallback for an already selected INTER4V MB.
+static void mc_four(EncoderImpl *impl, int mx, int my, const int *v) {
+  const int w = (int)impl->width, h = (int)impl->height;
+  int sx = 0, sy = 0;
+  for (int k = 0; k < 4; ++k) {
+    const int x = mx * 16 + 8 * (k & 1), y = my * 16 + 8 * (k >> 1);
+    const int dx = v[k * 2], dy = v[k * 2 + 1];
+    copy_block_hp(impl->pred_y.data() + y * w + x, w, impl->rec_y.data(), w, w, h,
+                  x + (dx >> 1), y + (dy >> 1), 8, 8, dx & 1, dy & 1);
+    sx += dx;
+    sy += dy;
+  }
+  auto chroma = [](int a) {
+    const int r = a & 15;
+    return (a >> 3) + ((r >= 3 && r <= 7) || r >= 14);
+  };
+  const int u = chroma(sx), t = chroma(sy), cw = w / 2;
+  for (int p = 0; p < 2; ++p) {
+    unsigned char *dst = p ? impl->pred_v.data() : impl->pred_u.data();
+    const unsigned char *src = p ? impl->rec_v.data() : impl->rec_u.data();
+    copy_block_hp(dst + my * 8 * cw + mx * 8, cw, src, cw, cw, h / 2,
+                  mx * 8 + (u >> 1), my * 8 + (t >> 1), 8, 8, u & 1, t & 1);
+  }
+}
+
 static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
+  // A B direct prediction needs all colocated vectors. Keep such anchors
+  // in 16x16 mode until the B path can consume a full 8x8 field.
+  if (impl->gpu)
+    impl->gpu->split4 = impl->gpu->motion_quality && !impl->b_group_n &&
+                        std::getenv("XVIDGPU_NO_4MV") == nullptr;
   BitstreamWriter &bs = impl->bs;
   const int w = (int)impl->width, h = (int)impl->height;
   const int num_mb = (int)(impl->mb_w * impl->mb_h);
@@ -1851,6 +1882,22 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     });
   }
 
+  const int *vectors4 = nullptr;
+  auto &mvd4 = impl->mvd4;
+  auto is_four = [&](int i) { return vectors4 && impl->p_which[i] == 2; };
+  auto component = [&](int i, int block, int axis) {
+    if (i < 0 || kind[i] != MB_INTER) return 0;
+    if (is_four(i)) return vectors4[i * 8 + block * 2 + axis];
+    return axis ? mb_dy[i] : mb_dx[i];
+  };
+  auto predict_mb = [&](int i) {
+    const int mx = i % (int)impl->mb_w, my = i / (int)impl->mb_w;
+    if (is_four(i))
+      mc_four(impl, mx, my, vectors4 + i * 8);
+    else if (kind[i] != MB_INTRA)
+      mc_mb(impl, pred_y, pred_u, pred_v, mx, my, mb_dx[i], mb_dy[i]);
+  };
+
   if (rd) {
     /* Inter (ME vector, zero, ME-field median) and intra are scored in parallel.
      * CUDA wavefront and host raster passes use the same selected-MV predictor. */
@@ -1914,6 +1961,9 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
         choices = impl->gpu->select_p(num_mb, lm);
       gpu_rd = choices || impl->gpu->finish_rd_inter(num_mb, 3, gd, gbits, gcbp);
       if (gpu_rd && !choices) {
+        vectors4 = impl->gpu->vectors4;
+        if (vectors4)
+          mvd4.resize((size_t)num_mb * 8);
         // Only valid scores are consumed. Candidate 1 is always the zero vector.
         for (int mvi = 0; mvi < num_mb; ++mvi) {
           const int mx = mvi % mb_w, my = mvi / mb_w;
@@ -2052,7 +2102,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
             dst[i] = (short)src[i];
           n_intra++;
         }
-      } else if (cb.cbp == 0 && cb.dx == 0 && cb.dy == 0) {
+      } else if (cb.cbp == 0 && cb.dx == 0 && cb.dy == 0 && !(vectors4 && best == 2)) {
         kind[mvi] = MB_SKIP;
         if (kind_b) {
           kind_b[mvi] = MB_SKIP;
@@ -2086,6 +2136,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
         store(i, p.best, {p.dx, p.dy, p.cbp & 63, 0, 0.f}, p.px, p.py);
       }
     } else {
+      int coded_q = impl->qscale;
       for (int my = 0; my < (int)impl->mb_h; my++) {
         for (int mx = 0; mx < mb_w; mx++) {
           const int mvi = my * mb_w + mx;
@@ -2094,6 +2145,13 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
             const int tr = mx + 1 < mb_w;
             px = median3(px, prev_row_mx[mx], tr ? prev_row_mx[mx + 1] : 0);
             py = median3(py, prev_row_my[mx], tr ? prev_row_my[mx + 1] : 0);
+          }
+          const int left = mx ? mvi - 1 : -1;
+          const int top = my ? mvi - mb_w : -1;
+          const int tr = my && mx + 1 < mb_w ? top + 1 : -1;
+          if (vectors4 && my) {
+            px = median3(component(left, 1, 0), component(top, 2, 0), component(tr, 2, 0));
+            py = median3(component(left, 1, 1), component(top, 2, 1), component(tr, 2, 1));
           }
           RdCand local[4];
           int best = 0;
@@ -2114,7 +2172,26 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
             if (ck.bits < 0)
               continue;
             int r;
-            if (k == kIntra)
+            if (vectors4 && k == 2) {
+              // INTER4V carries no DQUANT. A quantizer transition always
+              // needs a regular mode, even across skipped MBs or rows.
+              const int mq = gcbp[(size_t)mvi * 3 + k] >> 6;
+              if ((mq ? mq : impl->qscale) != coded_q)
+                continue;
+              const int *v = vectors4 + mvi * 8;
+              int *d = mvd4.data() + mvi * 8;
+              ck.dx = v[0];
+              ck.dy = v[1];
+              for (int a = 0; a < 2; ++a) {
+                d[a] = v[a] - (a ? py : px);
+                d[2+a] = v[2+a] - median3(v[a], component(top, 3, a), component(tr, 2, a));
+                d[4+a] = v[4+a] - median3(component(left, 3, a), v[a], v[2+a]);
+                d[6+a] = v[6+a] - median3(v[4+a], v[2+a], v[a]);
+              }
+              const int extra[] = {2, 3, 3, 2};
+              r = p_inter_header_bits(ck.cbp) + extra[ck.cbp & 3] + ck.bits;
+              for (int a = 0; a < 8; ++a) r += mvd_bits(d[a]);
+            } else if (k == kIntra)
               r = p_intra_header_bits(ck.cbp) + ck.bits;
             else if (ck.cbp == 0 && ck.dx == 0 && ck.dy == 0)
               r = 1;
@@ -2132,6 +2209,8 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
             if (q) mb_q[mvi] = (unsigned char)q;
           }
           store(mvi, best, local[best], px, py);
+          if (kind[mvi] != MB_SKIP)
+            coded_q = mb_q[mvi];
           row_mx[mx] = mb_dx[mvi];
           row_my[mx] = mb_dy[mvi];
         }
@@ -2146,8 +2225,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     if (!defer_mc) {
       parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
         for (int mvi = a; mvi < b; mvi++) {
-          if (kind[mvi] != MB_INTRA)
-            mc_mb(impl, pred_y, pred_u, pred_v, mvi % mb_w, mvi / mb_w, mb_dx[mvi], mb_dy[mvi]);
+          predict_mb(mvi);
         }
       });
     }
@@ -2277,8 +2355,13 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   for (int mvi = 0; mvi < num_mb; mvi++) {
     delta[mvi] = (signed char)(mb_q[mvi] - prev_q);
     const int mx = mvi % (int)impl->mb_w, my = mvi / (int)impl->mb_w;
-    if (kind[mvi] == MB_INTER)
+    if (is_four(mvi)) {
+      const int *v = vectors4 + mvi * 8;
+      for (int k = 0; k < 8; k += 2)
+        mv_range.add(v[k], v[k + 1]);
+    } else if (kind[mvi] == MB_INTER) {
       mv_range.add(mb_dx[mvi], mb_dy[mvi]);
+    }
     if (kind[mvi] == MB_INTRA) {
       prev_q = mb_q[mvi];
       impl->intra_cbp[mvi] = predict_intra_dc(impl, lv[mvi], mx, my, &impl->intra_dcd[mvi * 6]);
@@ -2287,7 +2370,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     }
     store_dc_invalid(impl, mx, my);
     const int dx = mb_dx[mvi], dy = mb_dy[mvi];
-    if (kind[mvi] == MB_SKIP || (impl->inter_cbp[inter_of[mvi]] == 0 && dx == 0 && dy == 0)) {
+    if (kind[mvi] == MB_SKIP || (!is_four(mvi) && impl->inter_cbp[inter_of[mvi]] == 0 && dx == 0 && dy == 0)) {
       impl->coloc_skip[mvi] = 1;
       impl->stat_skip++;
       continue;
@@ -2298,6 +2381,8 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
     impl->stat_inter++;
     impl->stat_absmv += std::abs(dx) + std::abs(dy);
   }
+  if (impl->env_stats && vectors4)
+    std::fprintf(stderr, "INTER4V=%d\n", (int)std::count(impl->p_which.begin(), impl->p_which.begin() + num_mb, 2));
   impl->fcode = mv_range.fcode();
   emit_vop_header(impl);
   if (gpu_rd) {
@@ -2315,8 +2400,15 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
       } else {
         const int k = inter_of[mvi];
         const int cbp = impl->inter_cbp[k];
-        write_mb_inter_header(rbs, cbp & 3, cbp >> 2, delta[mvi]);
-        write_motion_vector(rbs, mb_dx[mvi] - mb_px[mvi], mb_dy[mvi] - mb_py[mvi], impl->fcode);
+        const bool four = is_four(mvi);
+        write_mb_inter_header(rbs, cbp & 3, cbp >> 2, delta[mvi], four);
+        if (four) {
+          const int *d = mvd4.data() + mvi * 8;
+          for (int n = 0; n < 8; n += 2)
+            write_motion_vector(rbs, d[n], d[n + 1], impl->fcode);
+        } else {
+          write_motion_vector(rbs, mb_dx[mvi] - mb_px[mvi], mb_dy[mvi] - mb_py[mvi], impl->fcode);
+        }
         if (impl->gpu_lev) {
           const short *base = impl->gpu_lev + (size_t)mvi * 384;
           for (int b = 0; b < 6; b++) {
@@ -2348,9 +2440,7 @@ static void encode_p_vop(xvidgpu_encoder *enc, EncoderImpl *impl) {
   if (defer_mc) {
     parallel_range(impl->nthreads, num_mb, [&](int a, int b) {
       for (int mvi = a; mvi < b; mvi++) {
-        if (kind[mvi] != MB_INTRA)
-          mc_mb(impl, pred_y, pred_u, pred_v, mvi % (int)impl->mb_w, mvi / (int)impl->mb_w,
-                mb_dx[mvi], mb_dy[mvi]);
+        predict_mb(mvi);
       }
     });
   }

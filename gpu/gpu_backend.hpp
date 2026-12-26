@@ -29,6 +29,10 @@ struct PChoice {
 /** GPU engine abstraction: init, buffers, kernels (ME, DCT). */
 struct GpuBackend {
   virtual ~GpuBackend() = default;
+  // Candidate 2 on a P picture with no colocated B prediction.
+  bool split4 = false;
+  int *vectors4 = nullptr;  // 4 (x,y) pairs per MB, valid after finish_rd_inter
+
   // Configured once per encoder. Concurrent jobs may use different quantizers.
   bool motion_quality = false;
 

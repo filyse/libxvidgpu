@@ -338,7 +338,8 @@ public:
     short *dintra = reinterpret_cast<short *>(didx + nmb);
     cuda::launch_recon(d_ref_, d_ref_u_, d_ref_v_, d_next_y_, d_next_u_, d_next_v_, dk, dmv, dcbp,
                        d_lev_out_, n_intra > 0 ? dintra : nullptr, n_intra > 0 ? didx : nullptr, nmb,
-                       q, w, h, stream_);
+                       q, w, h, split4 ? reinterpret_cast<int *>(d_rd_dct_) : nullptr,
+                       d_which_, stream_);
     const size_t ysz = (size_t)w * (size_t)h, csz = ysz / 4;
     if (cudaMemcpyAsync(h_rec_y_, d_next_y_, ysz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
         cudaMemcpyAsync(h_rec_u_, d_next_u_, csz, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
@@ -532,10 +533,19 @@ public:
                           me_stride_, use_dev_mv ? nullptr : d_rd_dx_,
                           use_dev_mv ? nullptr : d_rd_dy_, use_dev_mv ? d_mv_ : nullptr,
                           use_dev_mv ? d_sad_ : nullptr, nmb, nper, q, d_rd_dct_, d_levels_,
-                          d_rd_dist_, d_rd_bits_, d_rd_cbp_, stream_, motion_quality);
+                          d_rd_dist_, d_rd_bits_, d_rd_cbp_, stream_, motion_quality, split4 && use_dev_mv);
     if (prof_)
       cudaEventRecord(rd_end_, stream_);
-    select_on_device_ = use_dev_mv && p_select_ready_ && rd_done_ && d_rpack_ && me_h_ / 16 <= 32 &&
+    // Level-based RD has no float-DCT gather. Reuse its pinned workspace
+    // until VLC consumes the four 8x8 predictors of the selected blocks.
+    vectors4 = nullptr;
+    if (split4 && use_dev_mv) {
+      vectors4 = reinterpret_cast<int *>(h_rd_dct_);
+      if (cudaMemcpyAsync(vectors4, d_rd_dct_, nmb * 8 * sizeof(int),
+                          cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+        return false;
+    }
+    select_on_device_ = !vectors4 && use_dev_mv && p_select_ready_ && rd_done_ && d_rpack_ && me_h_ / 16 <= 32 &&
                         nmb <= cuda::kMaxSelectMB && (me_w_ / 16) * (me_h_ / 16) == nmb;
     if (!select_on_device_ &&
         cudaMemcpyAsync(h_rd_pack_, d_rd_pack_, n * 12, cudaMemcpyDeviceToHost, stream_) !=

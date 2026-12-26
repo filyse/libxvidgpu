@@ -40,7 +40,7 @@ void launch_rd_inter(const unsigned char *cur_y, const unsigned char *ref_y,
                      const unsigned char *cur_v, const unsigned char *ref_v, int w, int h,
                      int stride, const int *dx, const int *dy, const int *mv, const int *sad,
                      int nmb, int nper, int q, float *dct, short *levels, float *dist, int *bits,
-                     int *cbp, cudaStream_t stream, bool motion_quality);
+                     int *cbp, cudaStream_t stream, bool motion_quality, bool split);
 
 /** Trellis of the chosen candidate. coef: nmb * 384 levels. which < 0 leaves cbp 0. */
 void launch_rd_trellis(const float *dct, const int *which, int nmb, int nper, int q, float lambda,
@@ -62,7 +62,7 @@ void launch_recon(const unsigned char *ref_y, const unsigned char *ref_u, const 
                   unsigned char *dst_y, unsigned char *dst_u, unsigned char *dst_v,
                   const unsigned char *kind, const int *mv, const int *cbp, const short *inter_coef,
                   const short *intra_coef, const int *intra_slot, int nmb, int q, int w, int h,
-                  cudaStream_t stream = 0);
+                  const int *split, const int *which, cudaStream_t stream = 0);
 
 /** Evaluate B-VOP early skip + chroma refine + direct/interpolate candidates on device.
  *  out_cand: nmb * 16 ints consumed by launch_b_select. */

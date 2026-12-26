@@ -44,7 +44,7 @@ void write_mb_intra_header(BitstreamWriter &bs, int cbpc, int cbpy);
 void write_mb_skip(BitstreamWriter &bs);
 
 /** P-VOP coded inter MB: COD=0, inter MCBPC, CBPY (xor 0xF), then MVD. */
-void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta = 0);
+void write_mb_inter_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta = 0, bool four = false);
 
 /** P-VOP intra MB: COD=0, inter-table MCBPC intra, ac_pred=0, CBPY (not xor). */
 void write_mb_p_intra_header(BitstreamWriter &bs, int cbpc, int cbpy, int delta = 0);
