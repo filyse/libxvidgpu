@@ -807,21 +807,50 @@ __device__ __forceinline__ int inter_level(float c, int i, int q, bool quality, 
 // orthonormal DCT, opposite edges cancel terms of unlike parity. Each
 // coefficient therefore interacts with just three others per axis.
 // Reuse the DCT scratch and keep reconstructed pictures decoder-exact.
-__device__ __forceinline__ float edge_adjust(const float *err, int i) {
+// Right/bottom edge reconstruction errors in the 1D DCT basis. Four
+// components per side suffice for all ten low-frequency coefficients.
+// Subtracting errors across an edge preserves a real step in the source.
+struct Seam {
+  float right[4], bottom[4];
+};
+
+__device__ __forceinline__ void project_seam(Seam &out, const float *err, int lane) {
+  if (lane < 8) {
+    const int freq = lane & 3;
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      sum += kC[k][7] * err[lane < 4 ? freq * 8 + k : k * 8 + freq];
+    if (lane < 4) out.right[freq] = sum;
+    else out.bottom[freq] = sum;
+  }
+}
+
+__device__ __forceinline__ float edge_adjust(const float *err, int i, const Seam *neighbors,
+                                             int block) {
   const int x = i & 7, y = i >> 3;
   const float ax = kC[x][0], ay = kC[y][0];
   float sum = 0.f;
 #pragma unroll
   for (int k = 2; k < 8; k += 2)
     sum += ax * kC[x ^ k][0] * err[i ^ k] + ay * kC[y ^ k][0] * err[i ^ (k * 8)];
-  constexpr float weight = .60f;
-  return 2.f * weight * sum / (1.f + 2.f * weight * (ax * ax + ay * ay));
+  constexpr float weight = .90f;
+  float correction = 2.f * weight * sum;
+  if (neighbors) {
+    // One causal pass over the internal boundaries of a 16x16 MB.
+    // Replacing each edge's e^2 with (e - neighbor_error)^2 adds
+    // just this linear term. Outside the MB the independent cost stays.
+    if (block & 1) correction -= weight * ax * neighbors[block - 1].right[y];
+    if (block & 2) correction -= weight * ay * neighbors[block - 2].bottom[x];
+  }
+  return correction / (1.f + 2.f * weight * (ax * ax + ay * ay));
 }
 
 // Each lane owns two coefficients. Only the first can be among the ten
 // low-frequency terms. Preserve the mean of smooth regions and shadows.
 __device__ __forceinline__ void quant_pair(const float *dct, float *err, int lane, int q,
-                                           bool quality, int cls, int &l0, int &l1) {
+                                           bool quality, int cls, int &l0, int &l1,
+                                           const Seam *neighbors = nullptr, int block = 0) {
   const float c0 = dct[lane], c1 = dct[lane + 32];
   l0 = inter_level(c0, lane, q, quality, cls);
   l1 = inter_level(c1, lane + 32, q, quality, cls);
@@ -832,7 +861,7 @@ __device__ __forceinline__ void quant_pair(const float *dct, float *err, int lan
   err[lane + 32] = c1 - (2 * q * l1 + (l1 > 0 ? add : (l1 < 0 ? -add : 0)));
   __syncwarp();
   if ((lane >> 3) + (lane & 7) <= 3 && (lane || (cls != SHADOW && cls != SMOOTH)))
-    l0 = inter_level(c0 + edge_adjust(err, lane), lane, q, true, cls);
+    l0 = inter_level(c0 + edge_adjust(err, lane, neighbors, block), lane, q, true, cls);
 }
 
 __device__ __forceinline__ void rd_predict(const int *mv, int mvi, int mx, int my, int mb_w,
@@ -1019,6 +1048,7 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
   __shared__ int sCandX[3], sCandY[3];
   __shared__ int sLev[64];
   __shared__ float sErr[64];
+  __shared__ Seam seams[3];
 
   const int bx = mx * 16, by = my * 16;
   for (int i = tid; i < 256; i += 32)
@@ -1242,7 +1272,7 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
        * order, so the distortion matches the serial sum. */
       const int cls = blk < 4 ? (int)((classes >> (2 * blk)) & 3u) : -1;
       int first, second;
-      quant_pair(a, b, tid, q, motion_quality, cls, first, second);
+      quant_pair(a, b, tid, q, motion_quality, cls, first, second, seams, blk);
       const int lev_base = ((int)mvi * nper + k) * 384 + blk * 64;
       for (int i = tid; i < 64; i += 32) {
         const float c = a[i];
@@ -1262,6 +1292,16 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
         // Keep secondary predictors cheap. Only refine the ME candidate.
         constexpr float lambda = .55f;
         tail_rd(a, sLev, sErr, levels + lev_base, lo | ((uint64_t)hi << 32), q, lambda * q * q);
+      }
+      if (motion_quality && blk < 3) {
+        // The final levels, including trellis changes, drive the next
+        // block. Reuse the transform scratch only after all lanes read it.
+        for (int i = tid; i < 64; i += 32) {
+          const int l = sLev[i];
+          b[i] = a[i] - (qmul * l + (l > 0 ? qadd : (l < 0 ? -qadd : 0)));
+        }
+        __syncwarp();
+        project_seam(seams[blk], b, tid);
       }
       const int lv0 = sLev[z0];
       const int lv1 = sLev[z1];
@@ -2360,6 +2400,7 @@ __global__ void b_quantize_kernel(const unsigned char *__restrict__ cur_y,
   __shared__ unsigned char py[256], ay[256], pu[64], au[64], pv[64], av[64];
   __shared__ float sh_fa[6][64], sh_fb[6][64];
   __shared__ int sh_cbp_bits[6];
+  __shared__ Seam seams[3];
 
   const int mb_w = w >> 4;
   const int mx = mvi % mb_w;
@@ -2445,6 +2486,20 @@ __global__ void b_quantize_kernel(const unsigned char *__restrict__ cur_y,
   }
   int first, second;
   quant_pair(fa, fb, lane, q, motion_quality, cls, first, second);
+  if (motion_quality) {
+    // B uses one warp per 8x8 block. Snapshot the initial errors, then
+    // read only the snapshot in all warps to avoid a scheduling dependency.
+    if (blk < 3) {
+      __syncwarp();
+      const int add = (q - 1) | 1;
+      fb[lane] = fa[lane] - (2 * q * first + (first > 0 ? add : (first < 0 ? -add : 0)));
+      __syncwarp();
+      project_seam(seams[blk], fb, lane);
+    }
+    __syncthreads();
+    if (blk > 0 && blk < 4)
+      quant_pair(fa, fb, lane, q, true, cls, first, second, seams, blk);
+  }
   const short l0 = (short)max(-2048, min(first, 2047));
   const short l1 = (short)max(-2048, min(second, 2047));
   const int bit = __any_sync(0xffffffffu, ((int)l0 | (int)l1) != 0) ? (1 << (5 - blk)) : 0;

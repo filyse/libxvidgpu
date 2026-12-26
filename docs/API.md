@@ -26,7 +26,7 @@ while (xvidgpu_flush(enc, &tail) == 0 && tail.size)
 xvidgpu_encoder_destroy(enc);
 ```
 
-`xvidgpu_version()` возвращает `"0.44.0"`, `xvidgpu_backend_name()` сообщает `"cuda"` или `"cpu"`.
+`xvidgpu_version()` возвращает `"0.45.0"`, `xvidgpu_backend_name()` сообщает `"cuda"` или `"cpu"`.
 
 ## Качество в движении
 
