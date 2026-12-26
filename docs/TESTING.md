@@ -55,3 +55,7 @@ $env:XVIDGPU_DEBUG_VOL_POSITIONS = "vol_positions.txt"
 ## Что не тестировать моками
 
 Compatibility идёт через C API и ffmpeg. Null-адаптер даёт CPU-путь без GPU.
+
+## Проверка реконструкции P
+
+Из рабочей папки запустите `scripts/check-reconstruction.ps1 -Bin <каталог с xvidgpuC.exe>` с FFmpeg в PATH. Проверка сравнивает 48 исходных опор кодера с декодированными кадрами при `-idct xvid` и выводит число выбранных INTER4V. Временные YUV и журнал остаются в отдельной папке `recon-*` для анализа.

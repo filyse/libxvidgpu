@@ -884,13 +884,11 @@ __device__ __forceinline__ void rd_predict(const int *mv, int mvi, int mx, int m
   }
 }
 
-/* One block per MB, 32 threads. Prediction in shared memory; every thread takes part in the
- * separable DCT so the transform does not spill through local memory. */
-// Bounded trellis over the last three nonzero AC symbols. Eight lanes
-// score all keep/reduce paths. Walk backwards to price the merged runs
+// Five nonzero AC symbols, one keep/reduce path per warp lane.
+// Walk backwards to price the merged runs
 // and the LAST flag, including the unchanged prefix's final symbol.
 __device__ __forceinline__ void tail_rd(const float *dct, int *lev, float *err, short *out,
-                                         uint64_t mask, int q, float lambda) {
+                                         uint64_t mask, int q, float lambda, int cls) {
   const int lane = threadIdx.x;
   const int add = (q - 1) | 1;
   // Protect DC and the first five AC coefficients (zigzag indices 0..5).
@@ -902,7 +900,7 @@ __device__ __forceinline__ void tail_rd(const float *dct, int *lev, float *err, 
   uint64_t left = mask;
   int pos = -1;
 #pragma unroll
-  for (int k = 0; k < 3; ++k) {
+  for (int k = 0; k < 5; ++k) {
     if (!(left & high))
       break;
     const int z = 63 - __clzll(left);
@@ -915,7 +913,12 @@ __device__ __forceinline__ void tail_rd(const float *dct, int *lev, float *err, 
       pos = i;
     if (reduce) {
       const float diff = dct[i] - (2 * q * v + (v > 0 ? add : (v < 0 ? -add : 0)));
-      penalty += diff * diff - err[i];
+      // Preserve structured low/mid frequencies and dark gradients.
+      // Expensive, isolated symbols in textured high bands get less weight.
+      const int band = (i >> 3) + (i & 7);
+      const float tone = cls == SHADOW || cls == SMOOTH ? 1.18f : 1.f;
+      const float visual = tone * (band <= 4 ? 1.20f : (band <= 7 ? 1.f : .84f));
+      penalty += visual * (diff * diff - err[i]);
     }
     if (v) {
       if (next >= 0)
@@ -936,7 +939,7 @@ __device__ __forceinline__ void tail_rd(const float *dct, int *lev, float *err, 
   float cost = penalty + lambda * bits;
   const float own = cost;
 #pragma unroll
-  for (int step = 4; step; step >>= 1)
+  for (int step = 16; step; step >>= 1)
     cost = fminf(cost, __shfl_xor_sync(0xffffffffu, cost, step));
   // In a tie the lower mask wins, preferring the original quantization.
   const int path = __ffs(__ballot_sync(0xffffffffu, own == cost)) - 1;
@@ -1286,12 +1289,12 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       __syncthreads();
       const int z0 = kZz[tid];
       const int z1 = kZz[tid + 32];
-      if (motion_quality && blk < 4 && k == 0 && q >= 2) {
+      if (motion_quality && blk < 4 && (k == 0 || four) && q >= 2) {
         const unsigned lo = __ballot_sync(0xffffffffu, sLev[z0] != 0);
         const unsigned hi = __ballot_sync(0xffffffffu, sLev[z1] != 0);
-        // Keep secondary predictors cheap. Only refine the ME candidate.
-        constexpr float lambda = .55f;
-        tail_rd(a, sLev, sErr, levels + lev_base, lo | ((uint64_t)hi << 32), q, lambda * q * q);
+        // Check both the primary prediction and a four-vector alternative.
+        constexpr float lambda = .70f;
+        tail_rd(a, sLev, sErr, levels + lev_base, lo | ((uint64_t)hi << 32), q, lambda * q * q, cls);
       }
       if (motion_quality && blk < 3) {
         // The final levels, including trellis changes, drive the next
