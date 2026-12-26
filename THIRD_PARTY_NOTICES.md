@@ -19,3 +19,13 @@ libxvidgpu further adapted that code (C++ namespace wrapping and a CUDA device c
 
 The full license text is in [LICENSES/LGPL-2.1.txt](LICENSES/LGPL-2.1.txt).
 If you did not receive a copy, see <https://www.gnu.org/licenses/>.
+
+## FFmpeg in the Windows portable archive
+
+The Windows archive includes FFmpeg programs and shared libraries. The build
+for v0.41.0 identifies itself as `N-118858-g740d400965-20250318`. The archive
+contains the distribution's license in `LICENSES/FFmpeg.txt` and the complete
+version and configuration output in `LICENSES/FFmpeg-build.txt`.
+
+- [FFmpeg source at the build revision](https://github.com/FFmpeg/FFmpeg/tree/740d400965)
+- [libxvidgpu sources and build instructions for this release](https://github.com/filyse/libxvidgpu/tree/v0.41.0)

@@ -8,7 +8,8 @@
 - Visual Studio 2022 Build Tools (C++), `vcvars64.bat`
 - CUDA Toolkit **13.3** для GPU-сборки
 - Ninja (генератор CUDA на Windows)
-- ffmpeg в `C:\FFmpeg\bin` или PATH (тесты Compatibility и job)
+- FFmpeg с заголовками и импортными библиотеками в `C:\FFmpeg` либо задайте `-DXVIDGPU_FFMPEG_ROOT=C:/path/to/ffmpeg`. Для встроенного декодирования нужны `include`, `lib` и DLL из `bin`. Без SDK сборка использует внешний процесс.
+- Добавьте `C:\FFmpeg\bin` или соответствующий каталог в PATH для запуска тестов. Архив Windows рассчитан на shared-сборку с `avcodec-61.dll`.
 
 ```powershell
 winget install Kitware.CMake
@@ -54,6 +55,10 @@ cmake --build build-cpu
 
 nvcc arch: `75` и `89`.
 
+## Версия
+
+Номер в `project(libxvidgpu VERSION …)` задаёт версию DLL, подпись в MPEG-4, ответ `xvidgpuC --version` и ресурсы версий Windows. После изменения номера пересоберите все цели. Упаковщик проверяет совпадение версии CLI, GUI, DLL и текста portable.
+
 ## Цели
 
 | Цель | Роль |
@@ -72,7 +77,7 @@ ctest --test-dir build-cuda --output-on-failure
 
 ```powershell
 cd build-cuda
-.\xvidgpuC.exe -i clip.mkv -o clip.avi --output-res 720x400 --cbr 1500 --gop-len 100
+.\xvidgpuC.exe -i clip.mkv -o clip.avi --output-res 720x400 --cbr 1500 --gop-len 100 --motion-quality
 .\xvidgpuGUI.exe
 .\encode_demo.exe encoded.bin 25 1500
 ffmpeg -f m4v -i encoded.bin -c copy out.avi

@@ -1,6 +1,9 @@
 #include "xvidgpu.h"
 #include "avi_writer.hpp"
 #include "mpeg4_syntax.hpp"
+#ifdef XVIDGPU_LAVC
+#include "lavc_source.hpp"
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -14,12 +17,16 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <memory>
 #include <cstddef>
 
 namespace xvidgpu {
-int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, xvidgpu_output *out);
-void pin_frame(xvidgpu_encoder *enc, void *p, size_t n);
-void warm_pic_pool(xvidgpu_encoder *enc, bool pin);
+unsigned char *reserve_scaled_frames(xvidgpu_encoder *enc, size_t bytes);
+int prefetch_motion(xvidgpu_encoder *enc, const unsigned char *y);
+int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, int motion,
+                    std::shared_ptr<unsigned char> device, xvidgpu_output *out);
+bool pin_frame(xvidgpu_encoder *enc, void *p, size_t n);
+bool warm_pic_pool(xvidgpu_encoder *enc, bool pin);
 }
 
 #ifdef _WIN32
@@ -623,7 +630,10 @@ struct AudioPump {
     CloseHandle(nul);
     proc_ = pi.hProcess;
     read_ = rd;
-    th_ = std::thread([this] { read_loop(); });
+    th_ = std::thread([this] {
+      read_loop();
+      finished_.store(true, std::memory_order_release);
+    });
     return true;
 #else
     (void)source;
@@ -631,10 +641,17 @@ struct AudioPump {
 #endif
   }
 
-  void join_natural() {
+  bool join_natural(const xvidgpu_job *job) {
+    // The final MP3 packets can lag the last video frame by several seconds.
+    while (job->should_stop && !finished_.load(std::memory_order_acquire)) {
+      if (stop_requested(job))
+        return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     natural_ = true;
     if (th_.joinable())
       th_.join();
+    return !stop_requested(job);
   }
 
   bool failed() const { return failed_.load(std::memory_order_relaxed); }
@@ -669,12 +686,47 @@ struct AudioPump {
     return n;
   }
 
+#ifdef XVIDGPU_LAVC
+  bool start_inproc(const char *source) {
+    if (!source || !xvidgpu::lavc_mp3_encoder_ok())
+      return false;
+    cancel_.store(false, std::memory_order_relaxed);
+    failed_.store(false, std::memory_order_relaxed);
+    std::string src(source);
+    th_ = std::thread([this, src] {
+      const int rc = xvidgpu::lavc_write_mp3(
+          src.c_str(),
+          [](const unsigned char *p, unsigned n, void *u) {
+            static_cast<AudioPump *>(u)->push_mp3(p, n);
+          },
+          [](void *u) {
+            return static_cast<AudioPump *>(u)->cancel_.load(std::memory_order_relaxed);
+          },
+          this);
+      if (rc < 0)
+        failed_.store(true, std::memory_order_relaxed);
+      finished_.store(true, std::memory_order_release);
+    });
+    return true;
+  }
+#endif
+
+  void push_mp3(const unsigned char *p, unsigned n) {
+    if (!p || n == 0 || n > 2048)
+      return;
+    const unsigned short len = (unsigned short)n;
+    push_chunk(p, &len, 1, n);
+  }
+
   void shutdown() {
+    cancel_.store(true, std::memory_order_relaxed);
 #ifdef _WIN32
     if (!natural_ && proc_)
       TerminateProcess(proc_, 1);
+#endif
     if (th_.joinable())
       th_.join();
+#ifdef _WIN32
     if (read_)
       CloseHandle(read_);
     if (proc_)
@@ -782,6 +834,7 @@ struct AudioPump {
   size_t idx_r_ = 0;
   std::thread th_;
   std::atomic<bool> failed_{false};
+  std::atomic<bool> cancel_{false}, finished_{false};
   bool natural_ = false;
   int written_ = 0;
 #ifdef _WIN32
@@ -795,10 +848,26 @@ struct AudioPump {
 extern "C" {
 
 int xvidgpu_encode_file(const xvidgpu_job *job) {
+  return xvidgpu_encode_file_ex(job, 0);
+}
+
+int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
+  if (flags & ~XVIDGPU_MOTION_QUALITY)
+    return -1;
   if (!job || !job->input_path || !job->output_path)
     return -1;
+  if (stop_requested(job))
+    return XVIDGPU_STOPPED;
 
   FILE *in = nullptr;
+#ifdef XVIDGPU_LAVC
+  /* Addresses remain stable through shutdown, even for queued/abandoned GOPs. */
+  std::vector<std::vector<unsigned char>> scale_slots;
+  xvidgpu::LavcSource lavc;
+  bool lavc_on = false;
+#else
+  const bool lavc_on = false;
+#endif
 #ifdef _WIN32
   HANDLE video_proc = nullptr;
 #endif
@@ -865,9 +934,30 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       p.fps_den = 1;
     }
   } else {
-    /* MKV/MP4/AVI/etc: decode with ffmpeg. Never treat a container as raw I420. */
+    /* MKV/MP4/AVI/etc.: decode in-process via libavformat/libavcodec when built
+     * with FFmpeg (unless XVIDGPU_FFMPEG_PIPE=1 or a custom CFR resample is set). */
     std::fclose(in);
     in = nullptr;
+#ifdef XVIDGPU_LAVC
+    if (!user_fps && std::getenv("XVIDGPU_FFMPEG_PIPE") == nullptr) {
+      const bool allow_cuda = std::getenv("XVIDGPU_CPU_DECODE") == nullptr;
+      const bool hybrid = allow_cuda && std::getenv("XVIDGPU_NO_HYBRID") == nullptr;
+      if (lavc.open(job->input_path, p.width, p.height, allow_cuda, hybrid,
+                    (flags & XVIDGPU_MOTION_QUALITY) != 0)) {
+        lavc_on = true;
+        pipe_in = true;
+        probed.audio = lavc.info().audio;
+        probed.duration = lavc.info().duration;
+        p.width = lavc.info().width;
+        p.height = lavc.info().height;
+        p.fps_num = lavc.info().fps_num;
+        p.fps_den = lavc.info().fps_den ? lavc.info().fps_den : 1;
+        y4m = false;
+        emit_log(job, lavc.log_line());
+      }
+    }
+#endif
+    if (!lavc_on) {
     emit_log(job, "input is a container — decoding via ffmpeg (I420 / Y4M pipe)");
     probed = probe_source(job->input_path);
     const bool downscale = p.width >= 16 && p.height >= 16 &&
@@ -913,6 +1003,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     p.fps_num = fn;
     p.fps_den = fd ? fd : 1;
     y4m = true;
+    }
   }
 
   snap_ntsc_rate(&p.fps_num, &p.fps_den);
@@ -939,7 +1030,12 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   std::string app_name;
   const char *avi_path = job->output_path;
   if (want_audio) {
-    parallel_audio = audio.start(job->input_path);
+#ifdef XVIDGPU_LAVC
+    if (!parallel_audio && std::getenv("XVIDGPU_FFMPEG_PIPE") == nullptr)
+      parallel_audio = audio.start_inproc(job->input_path);
+#endif
+    if (!parallel_audio)
+      parallel_audio = audio.start(job->input_path);
     if (parallel_audio) {
       app_name = std::string("xvidgpu ") + xvidgpu_version();
       emit_log(job, "audio: MP3 192 kbps 48 kHz encodes while video renders");
@@ -956,7 +1052,7 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return -3;
   }
 
-  xvidgpu_encoder *enc = xvidgpu_encoder_create(&p);
+  xvidgpu_encoder *enc = xvidgpu_encoder_create_ex(&p, flags);
   if (!enc) {
     close_in();
     if (out)
@@ -968,7 +1064,13 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   const size_t uvsz = ysz / 4;
   const size_t framesz = ysz + 2 * uvsz;
   std::vector<unsigned char> yuv(framesz);
-  auto read_into = [&](unsigned char *dst) -> int {
+  using DeviceFrame = std::shared_ptr<unsigned char>;
+  auto read_into = [&](std::vector<unsigned char> &buf, DeviceFrame &device) -> int {
+#ifdef XVIDGPU_LAVC
+    if (lavc_on)
+      return lavc.read(buf, device);
+#endif
+    unsigned char *dst = buf.data();
     if (y4m)
       return read_y4m_frame(in, dst, framesz);
     const size_t n = std::fread(dst, 1, framesz, in);
@@ -985,10 +1087,13 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   emit_log(job, line);
   std::snprintf(line, sizeof(line),
                 "video encoder: libxvidgpu %s (own MPEG-4 Part 2 encoder, ME on %s). "
-                "ffmpeg decodes the input; MP3 is encoded in parallel and muxed here.",
-                xvidgpu_version(), std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA");
+                "%s; MP3 is encoded in parallel and muxed here.",
+                xvidgpu_version(), std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA",
+                lavc_on ? "libavcodec decodes in-process" : "ffmpeg decodes the input");
   emit_log(job, line);
 
+  if (flags & XVIDGPU_MOTION_QUALITY)
+    emit_log(job, "quality: motion-adaptive quantization");
   unsigned total = job->frames;
   if (total == 0 && !pipe_in)
     total = y4m ? count_y4m_frames(in, framesz) : count_raw_frames(in, framesz);
@@ -1001,6 +1106,8 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     std::mutex mu;
     std::condition_variable cv;
     std::vector<unsigned char> slot[kAhead];
+    int motion[kAhead] = {};
+    DeviceFrame device[kAhead];
     int n = 0;
     int r = 0;
     int w = 0;
@@ -1011,33 +1118,60 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   for (auto &s : ahead.slot)
     s.resize(framesz);
   const bool use_pin = std::getenv("XVIDGPU_NO_PIN") == nullptr;
-  xvidgpu::warm_pic_pool(enc, use_pin);
+  bool pinned = xvidgpu::warm_pic_pool(enc, use_pin);
   if (use_pin) {
-    xvidgpu::pin_frame(enc, yuv.data(), framesz);
+    pinned &= xvidgpu::pin_frame(enc, yuv.data(), framesz);
     for (auto &s : ahead.slot)
-      xvidgpu::pin_frame(enc, s.data(), s.size());
+      pinned &= xvidgpu::pin_frame(enc, s.data(), s.size());
   }
+#ifdef XVIDGPU_LAVC
+  if (lavc_on && framesz && !std::getenv("XVIDGPU_NO_RESIDENT")) {
+    // Keep GPU input bounded even with multiple future GOPs being decoded.
+    const size_t limit = lavc.device_slot_limit();
+    const size_t capacity = (192u << 20) / framesz;
+    const size_t count = limit < capacity ? limit : capacity;
+    if (count) {
+      if (auto *base = xvidgpu::reserve_scaled_frames(enc, count * framesz))
+        lavc.set_device_pool(base, count);
+    }
+  }
+  /* All three pools exchange storage. Only opt into direct D2H when every
+   * buffer is registered. Bound additional pinned storage to 48 MiB. */
+  if (lavc_on && pinned && framesz) {
+    const size_t capacity = (48u << 20) / framesz;
+    const size_t limit = lavc.scale_slot_limit();
+    scale_slots.resize(limit < capacity ? limit : capacity);
+    for (auto &slot : scale_slots) {
+      slot.resize(framesz);
+      if (!xvidgpu::pin_frame(enc, slot.data(), framesz))
+        break;
+      lavc.add_scale_slot(slot);
+    }
+  }
+#endif
 
   unsigned long long bytes_out = 0;
   unsigned encoded = 0;
+  bool stopped = false;
+  const bool profile = std::getenv("XVIDGPU_PROF") != nullptr;
+  double input_wait = 0.0;
+  auto cancel_output = [&]() {
+    audio.shutdown();
+    if (want_avi)
+      avi.close();
+    // The destination may still contain an earlier successful encode if
+    // the fallback muxer has not opened it yet. Only remove our work file.
+    const bool removed = std::remove(avi_path) == 0;
+    std::snprintf(line, sizeof(line), "stopped by user after %u frames, partial output %s",
+                  encoded, removed ? "removed" : "could not be removed");
+    emit_log(job, line);
+    return XVIDGPU_STOPPED;
+  };
   const auto t0 = std::chrono::steady_clock::now();
 
-  int rd = read_into(yuv.data());
-  if (rd > 0) {
-    xvidgpu_encoder_destroy(enc);
-    close_in();
-    if (out)
-      std::fclose(out);
-    return -10;
-  }
-  if (rd < 0) {
-    xvidgpu_encoder_destroy(enc);
-    close_in();
-    if (out)
-      std::fclose(out);
-    return -7;
-  }
-
+  // Use the same cancellable wait for the first frame as for every later one.
+  int motion = -1;
+  DeviceFrame device;
   std::thread pre([&] {
     for (;;) {
       int idx = 0;
@@ -1048,7 +1182,9 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
           return;
         idx = ahead.w;
       }
-      const int rd = read_into(ahead.slot[idx].data());
+      const int rd = read_into(ahead.slot[idx], ahead.device[idx]);
+      if (rd == 0)
+        ahead.motion[idx] = xvidgpu::prefetch_motion(enc, ahead.slot[idx].data());
       std::lock_guard<std::mutex> lk(ahead.mu);
       if (ahead.quit) {
         ahead.cv.notify_all();
@@ -1076,7 +1212,25 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
   int pre_rd = 1;
   auto take_next = [&]() -> bool {
     std::unique_lock<std::mutex> lk(ahead.mu);
-    ahead.cv.wait(lk, [&] { return ahead.n > 0 || ahead.eof || ahead.quit; });
+    auto ready = [&] { return ahead.n > 0 || ahead.eof || ahead.quit; };
+    if (!ready()) {
+      std::chrono::steady_clock::time_point t;
+      if (profile)
+        t = std::chrono::steady_clock::now();
+      if (!job->should_stop) {
+        ahead.cv.wait(lk, ready);
+      } else {
+        while (!ahead.cv.wait_for(lk, std::chrono::milliseconds(20), ready)) {
+          lk.unlock();
+          stopped = stop_requested(job);
+          if (stopped)
+            return false;
+          lk.lock();
+        }
+      }
+      if (profile)
+        input_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    }
     if (ahead.n == 0) {
       pre_rd = ahead.eof_rd;
       return false;
@@ -1085,12 +1239,17 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     ahead.r = (ahead.r + 1) % kAhead;
     ahead.n--;
     yuv.swap(ahead.slot[idx]);
+    motion = ahead.motion[idx];
+    device = std::move(ahead.device[idx]);
     lk.unlock();
     pre_rd = 0;
     ahead.cv.notify_all();
     return true;
   };
   auto stop_pre = [&]() {
+#ifdef XVIDGPU_LAVC
+    lavc.request_stop();
+#endif
     bool at_eof = false;
     {
       std::lock_guard<std::mutex> lk(ahead.mu);
@@ -1102,9 +1261,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     ahead.cv.notify_all();
     if (pre.joinable())
       pre.join();
+#ifdef XVIDGPU_LAVC
+    lavc.close();
+#endif
   };
 
-  bool stopped = false;
   for (;;) {
     if (total && encoded >= total)
       break;
@@ -1112,9 +1273,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       stopped = true;
       break;
     }
+    if (!take_next())
+      break;
 
     xvidgpu_output chunk = {};
-    if (xvidgpu::encode_exchange(enc, yuv, &chunk) != 0) {
+    if (xvidgpu::encode_exchange(enc, yuv, motion, std::move(device), &chunk) != 0) {
       stop_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();
@@ -1162,34 +1325,20 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
                     bytes_out / (1024.0 * 1024.0));
       emit_log(job, line);
     }
-
-    if (total && encoded >= total)
-      break;
-    if (!take_next())
-      break;
-    if (pre_rd < 0) {
-      stop_pre();
-      xvidgpu_encoder_destroy(enc);
-      close_in();
-      if (out) std::fclose(out);
-      return -7;
-    }
   }
   stop_pre();
 
-  if (stopped) {
+  if (stopped || stop_requested(job)) {
     xvidgpu_encoder_destroy(enc);
     close_in();
     if (out) std::fclose(out);
-    if (want_avi)
-      avi.close();
-    std::remove(avi_path);
-    if (avi_path != job->output_path)
-      std::remove(job->output_path);
-    std::snprintf(line, sizeof(line), "stopped by user after %u frames, partial output removed",
-                  encoded);
-    emit_log(job, line);
-    return XVIDGPU_STOPPED;
+    return cancel_output();
+  }
+  if (pre_rd < 0) {
+    xvidgpu_encoder_destroy(enc);
+    close_in();
+    if (out) std::fclose(out);
+    return -7;
   }
 
   for (;;) {
@@ -1214,8 +1363,15 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
     return -10;
   }
 
+  if (profile)
+    std::fprintf(stderr, "prof job wait input   %8.3f s\n", input_wait);
   if (parallel_audio) {
-    audio.join_natural();
+    const auto audio_start = std::chrono::steady_clock::now();
+    if (!audio.join_natural(job))
+      return cancel_output();
+    if (profile)
+      std::fprintf(stderr, "prof job wait audio   %8.3f s\n",
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - audio_start).count());
     audio.drain(avi, encoded, p.fps_num, p.fps_den, true);
     if (audio.written() > 0 && !audio.failed())
       emit_log(job, "audio: muxed MP3 192 kbps 48 kHz");
@@ -1223,16 +1379,11 @@ int xvidgpu_encode_file(const xvidgpu_job *job) {
       emit_log(job, "audio mux failed — video is in the AVI, audio track is empty");
   }
 
+  if (stop_requested(job))
+    return cancel_output();
   if (want_avi && !avi.close())
     return -11;
 
-  if (want_audio && !parallel_audio && stop_requested(job)) {
-    if (!tmp_video.empty())
-      std::remove(tmp_video.c_str());
-    std::remove(job->output_path);
-    emit_log(job, "stopped by user before audio mux, partial output removed");
-    return XVIDGPU_STOPPED;
-  }
   if (want_audio && !parallel_audio) {
     if (mux_mp3_192(tmp_video.c_str(), job->input_path, job->output_path, p.fps_num, p.fps_den)) {
       std::remove(tmp_video.c_str());

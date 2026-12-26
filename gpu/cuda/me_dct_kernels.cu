@@ -1,4 +1,5 @@
 #include "me_dct_kernels.cuh"
+#include "gpu_backend.hpp"
 #include <cuda_runtime.h>
 #include <climits>
 #include <cstdio>
@@ -137,11 +138,21 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
   __shared__ int sh_sad[256], sh_dx[256], sh_dy[256];
   __shared__ int sh_sad0;
 
-  sh_cur[tid] = cur[(by + (tid >> 4)) * stride + bx + (tid & 15)];
+  const int pix0 = cur[(by + (tid >> 4)) * stride + bx + (tid & 15)];
+  sh_cur[tid] = (unsigned char)pix0;
+  {
+    const int r0 = ref[(by + (tid >> 4)) * stride + bx + (tid & 15)];
+    int d0 = pix0 > r0 ? pix0 - r0 : r0 - pix0;
+    for (int off = 16; off > 0; off >>= 1)
+      d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+    if ((tid & 31) == 0)
+      sh_sad[tid >> 5] = d0;
+  }
   __syncthreads();
-
-  if (tid == 0)
-    sh_sad0 = sad16_shared(sh_cur, ref, stride, bx, by);
+  if (tid == 0) {
+    sh_sad0 = sh_sad[0] + sh_sad[1] + sh_sad[2] + sh_sad[3] +
+              sh_sad[4] + sh_sad[5] + sh_sad[6] + sh_sad[7];
+  }
   __syncthreads();
   /* The pole test runs only when the block would have been forced to MV 0. A moving
    * block never enters, so the extra syncs stay off the common path. */
@@ -213,21 +224,21 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
     __shared__ __align__(16) unsigned char sh_win[kWinPitch * kWin];
     __shared__ unsigned int sh_curw[64];
     const unsigned char *wsrc = ref + (by + min_dy) * stride + bx + min_dx;
-    for (int r = tid; r < win_h; r += 256) {
-      const unsigned char *src = wsrc + r * stride;
+    for (int idx = tid; idx < win_h * 32; idx += 256) {
+      const int r = idx >> 5;
+      const int c = (idx & 31) * 4;
       unsigned char *dst = sh_win + r * kWinPitch;
-      int c = 0;
-      for (; c + 4 <= win_w; c += 4) {
-        const unsigned v = load4(src + c);
+      if (c + 4 <= win_w) {
+        const unsigned v = load4(wsrc + r * stride + c);
         dst[c] = (unsigned char)v;
         dst[c + 1] = (unsigned char)(v >> 8);
         dst[c + 2] = (unsigned char)(v >> 16);
         dst[c + 3] = (unsigned char)(v >> 24);
+      } else if (c < kWinPitch) {
+        const unsigned char *src = wsrc + r * stride;
+        for (int k = c; k < c + 4 && k < kWinPitch; k++)
+          dst[k] = (k < win_w) ? src[k] : 0;
       }
-      for (; c < win_w; c++)
-        dst[c] = src[c];
-      for (; c < kWinPitch; c++)
-        dst[c] = 0;
     }
     if (tid < 64) {
       const unsigned char *c = sh_cur + (tid >> 2) * 16 + (tid & 3) * 4;
@@ -242,7 +253,7 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
       const int dx = min_dx + ox, dy = min_dy + oy;
       int s = 0;
 #pragma unroll
-      for (int y = 0; y < 8; y++) {
+      for (int y = 0; y < 4; y++) {
         const unsigned int *q = rw + y * (kWinPitch / 4);
         const unsigned a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3], a4 = q[4];
         s += __vsadu4(__funnelshift_r(a0, a1, shift), sh_curw[y * 4]);
@@ -250,11 +261,32 @@ __global__ void me_mb_kernel(const unsigned char *__restrict__ cur,
         s += __vsadu4(__funnelshift_r(a2, a3, shift), sh_curw[y * 4 + 2]);
         s += __vsadu4(__funnelshift_r(a3, a4, shift), sh_curw[y * 4 + 3]);
       }
-      /* The other 8 rows cannot make this a winner, including an equal-SAD shorter vector. */
       if (s > best)
         continue;
 #pragma unroll
-      for (int y = 8; y < 16; y++) {
+      for (int y = 4; y < 8; y++) {
+        const unsigned int *q = rw + y * (kWinPitch / 4);
+        const unsigned a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3], a4 = q[4];
+        s += __vsadu4(__funnelshift_r(a0, a1, shift), sh_curw[y * 4]);
+        s += __vsadu4(__funnelshift_r(a1, a2, shift), sh_curw[y * 4 + 1]);
+        s += __vsadu4(__funnelshift_r(a2, a3, shift), sh_curw[y * 4 + 2]);
+        s += __vsadu4(__funnelshift_r(a3, a4, shift), sh_curw[y * 4 + 3]);
+      }
+      if (s > best)
+        continue;
+#pragma unroll
+      for (int y = 8; y < 12; y++) {
+        const unsigned int *q = rw + y * (kWinPitch / 4);
+        const unsigned a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3], a4 = q[4];
+        s += __vsadu4(__funnelshift_r(a0, a1, shift), sh_curw[y * 4]);
+        s += __vsadu4(__funnelshift_r(a1, a2, shift), sh_curw[y * 4 + 1]);
+        s += __vsadu4(__funnelshift_r(a2, a3, shift), sh_curw[y * 4 + 2]);
+        s += __vsadu4(__funnelshift_r(a3, a4, shift), sh_curw[y * 4 + 3]);
+      }
+      if (s > best)
+        continue;
+#pragma unroll
+      for (int y = 12; y < 16; y++) {
         const unsigned int *q = rw + y * (kWinPitch / 4);
         const unsigned a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3], a4 = q[4];
         s += __vsadu4(__funnelshift_r(a0, a1, shift), sh_curw[y * 4]);
@@ -441,11 +473,20 @@ __global__ void chroma_refine_kernel(const unsigned char *__restrict__ cur_y,
                                      const unsigned char *__restrict__ ref_v, int w, int h,
                                      int stride, const int *__restrict__ mv_in,
                                      const int *__restrict__ sad_in, int *__restrict__ mv_out,
-                                     int *__restrict__ sad_out, int lambda) {
+                                     int *__restrict__ sad_out, int lambda,
+                                     const unsigned char *__restrict__ skip) {
   const int mvi = (int)blockIdx.x;
   const int nmb = (w >> 4) * (h >> 4);
   if (mvi >= nmb)
     return;
+  if (skip && skip[mvi]) {
+    if (threadIdx.x == 0) {
+      mv_out[mvi * 2] = mv_in[mvi * 2];
+      mv_out[mvi * 2 + 1] = mv_in[mvi * 2 + 1];
+      sad_out[mvi] = sad_in[mvi];
+    }
+    return;
+  }
   const int lane = (int)threadIdx.x & 31;
   const int warp = (int)threadIdx.x >> 5;
   const int nwarps = (int)blockDim.x >> 5;
@@ -505,11 +546,15 @@ __global__ void chroma_refine_kernel(const unsigned char *__restrict__ cur_y,
       const bool inside = x0 >= -1 && y0 >= -1 && x0 + 16 <= w && y0 + 16 <= h;
       const bool fast = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
       int row = 0;
-      if (fast && lane < 16)
-        row = sad_bytes(shY + lane * 16, ref_y + (y0 + lane) * stride + x0, stride, 16, hx, hy);
-      else if (inside && lane < 16)
+      if (fast) {
+        const int r = lane >> 1;
+        const int c8 = (lane & 1) * 8;
+        row = sad_bytes(shY + r * 16 + c8, ref_y + (y0 + r) * stride + x0 + c8, stride, 8, hx, hy);
+      } else if (inside && lane < 16) {
         row = sad_rows(cur_y + by * stride + bx, stride, ref_y, stride, w, h, x0, y0, hx, hy, 16,
                        lane, 16);
+      }
+      row += __shfl_xor_sync(0xffffffff, row, 16);
       row += __shfl_xor_sync(0xffffffff, row, 8);
       row += __shfl_xor_sync(0xffffffff, row, 4);
       row += __shfl_xor_sync(0xffffffff, row, 2);
@@ -574,10 +619,11 @@ void launch_chroma_refine(const unsigned char *cur_y, const unsigned char *ref_y
                           const unsigned char *cur_u, const unsigned char *ref_u,
                           const unsigned char *cur_v, const unsigned char *ref_v, int w, int h,
                           int stride, const int *mv_in, const int *sad_in, int *mv_out,
-                          int *sad_out, int lambda, cudaStream_t stream) {
+                          int *sad_out, int lambda, cudaStream_t stream,
+                          const unsigned char *skip) {
   const int nmb = (w >> 4) * (h >> 4);
   chroma_refine_kernel<<<nmb, 160, 0, stream>>>(cur_y, ref_y, cur_u, ref_u, cur_v, ref_v, w, h,
-                                                stride, mv_in, sad_in, mv_out, sad_out, lambda);
+                                                stride, mv_in, sad_in, mv_out, sad_out, lambda, skip);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -709,6 +755,106 @@ __constant__ int kZz[64] = {
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
 __constant__ unsigned char kInterLen[2 * 64 * 64];
 
+// Classify each source block once, independently of the prediction.
+// Each group reads 64 samples using 8 lanes for P or 32 lanes for B.
+enum DetailClass { NORMAL, SHADOW, SMOOTH, CONTRAST };
+
+template<int lanes>
+__device__ __forceinline__ int luma_class(const unsigned char *src, int stride, int lane) {
+  const unsigned char *p = src + (lane >> 3) * stride + (lane & 7);
+  int lo = *p, hi = lo;
+#pragma unroll
+  for (int y = lanes / 8; y < 8; y += lanes / 8) {
+    const int sample = p[y * stride];
+    lo = min(lo, sample);
+    hi = max(hi, sample);
+  }
+#pragma unroll
+  for (int step = lanes / 2; step; step >>= 1) {
+    lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, step));
+    hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, step));
+  }
+  if (hi < 80 && hi - lo <= 48)
+    return SHADOW;
+  if (hi - lo <= 18)
+    return SMOOTH;
+  return hi - lo >= 60 ? CONTRAST : NORMAL;
+}
+
+// Set the first nonzero threshold by frequency. Reserve more bits for
+// dark gradients and strong contours. Keep chroma on the original curve.
+__device__ __forceinline__ int inter_level(float c, int i, int q, bool quality, int cls) {
+  const float mag = fabsf(c);
+  float threshold = 1.8f * q;
+  if (quality) {
+    const int band = (i >> 3) + (i & 7);
+    const bool flat = cls == SHADOW || cls == SMOOTH;
+    if (!band)
+      threshold = flat ? .5f * (2 * q + ((q - 1) | 1)) : 1.65f * q;
+    else if (band <= 2)
+      threshold = (flat ? 1.63f : 1.75f) * q;
+    else {
+      const float extra = cls == SHADOW ? .09f : (cls == SMOOTH ? .18f :
+                          (cls == CONTRAST ? .25f : (cls == NORMAL ? .36f : 0.f)));
+      threshold = (band <= 5 ? 1.95f + extra * .36f : 2.22f + extra) * q;
+    }
+  }
+  const int l = mag >= threshold ? max(1, (int)(mag / (2 * q))) : 0;
+  return c < 0.f ? -l : l;
+}
+
+// Weight errors at the four outer rows/columns of the 8x8 block. For
+// orthonormal DCT, opposite edges cancel terms of unlike parity. Each
+// coefficient therefore interacts with just three others per axis.
+// Reuse the DCT scratch and keep reconstructed pictures decoder-exact.
+__device__ __forceinline__ float edge_adjust(const float *err, int i) {
+  const int x = i & 7, y = i >> 3;
+  const float ax = kC[x][0], ay = kC[y][0];
+  float sum = 0.f;
+#pragma unroll
+  for (int k = 2; k < 8; k += 2)
+    sum += ax * kC[x ^ k][0] * err[i ^ k] + ay * kC[y ^ k][0] * err[i ^ (k * 8)];
+  constexpr float weight = .60f;
+  return 2.f * weight * sum / (1.f + 2.f * weight * (ax * ax + ay * ay));
+}
+
+// Each lane owns two coefficients. Only the first can be among the ten
+// low-frequency terms. Preserve the mean of smooth regions and shadows.
+__device__ __forceinline__ void quant_pair(const float *dct, float *err, int lane, int q,
+                                           bool quality, int cls, int &l0, int &l1) {
+  const float c0 = dct[lane], c1 = dct[lane + 32];
+  l0 = inter_level(c0, lane, q, quality, cls);
+  l1 = inter_level(c1, lane + 32, q, quality, cls);
+  if (!quality || cls < 0)
+    return;
+  const int add = (q - 1) | 1;
+  err[lane] = c0 - (2 * q * l0 + (l0 > 0 ? add : (l0 < 0 ? -add : 0)));
+  err[lane + 32] = c1 - (2 * q * l1 + (l1 > 0 ? add : (l1 < 0 ? -add : 0)));
+  __syncwarp();
+  if ((lane >> 3) + (lane & 7) <= 3 && (lane || (cls != SHADOW && cls != SMOOTH)))
+    l0 = inter_level(c0 + edge_adjust(err, lane), lane, q, true, cls);
+}
+
+__device__ __forceinline__ void rd_predict(const int *mv, int mvi, int mx, int my, int mb_w,
+                                          int &pfx, int &pfy) {
+  pfx = pfy = 0;
+  if (my == 0) {
+    if (mx) {
+      pfx = mv[(mvi - 1) * 2];
+      pfy = mv[(mvi - 1) * 2 + 1];
+    }
+  } else {
+    const int lx = mx ? mv[(mvi - 1) * 2] : 0;
+    const int ly = mx ? mv[(mvi - 1) * 2 + 1] : 0;
+    const int tx = mv[(mvi - mb_w) * 2];
+    const int ty = mv[(mvi - mb_w) * 2 + 1];
+    const int trx = mx + 1 < mb_w ? mv[(mvi - mb_w + 1) * 2] : 0;
+    const int try_ = mx + 1 < mb_w ? mv[(mvi - mb_w + 1) * 2 + 1] : 0;
+    pfx = median3_dev(lx, tx, trx);
+    pfy = median3_dev(ly, ty, try_);
+  }
+}
+
 /* One block per MB, 32 threads. Prediction in shared memory; every thread takes part in the
  * separable DCT so the transform does not spill through local memory. */
 __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
@@ -721,7 +867,7 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
                               const int *__restrict__ mv, const int *__restrict__ sad, int nper,
                               int q, float *__restrict__ dct, short *__restrict__ levels,
                               float *__restrict__ dist, int *__restrict__ bits,
-                              int *__restrict__ cbp_out) {
+                              int *__restrict__ cbp_out, bool motion_quality) {
   (void)dct;
   const int mvi = (int)blockIdx.x;
   const int nmb = (w >> 4) * (h >> 4);
@@ -755,22 +901,8 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       sCandY[0] = mvy;
       sCandX[1] = (mvx || mvy) ? 0 : 32767;
       sCandY[1] = (mvx || mvy) ? 0 : 32767;
-      int pfx = 0, pfy = 0;
-      if (my == 0) {
-        if (mx) {
-          pfx = mv[(mvi - 1) * 2];
-          pfy = mv[(mvi - 1) * 2 + 1];
-        }
-      } else {
-        const int lx = mx ? mv[(mvi - 1) * 2] : 0;
-        const int ly = mx ? mv[(mvi - 1) * 2 + 1] : 0;
-        const int tx = mv[(mvi - mb_w) * 2];
-        const int ty = mv[(mvi - mb_w) * 2 + 1];
-        const int trx = mx + 1 < mb_w ? mv[(mvi - mb_w + 1) * 2] : 0;
-        const int try_ = mx + 1 < mb_w ? mv[(mvi - mb_w + 1) * 2 + 1] : 0;
-        pfx = median3_dev(lx, tx, trx);
-        pfy = median3_dev(ly, ty, try_);
-      }
+      int pfx, pfy;
+      rd_predict(mv, mvi, mx, my, mb_w, pfx, pfy);
       if ((pfx != mvx || pfy != mvy) && (pfx || pfy)) {
         sCandX[2] = pfx;
         sCandY[2] = pfy;
@@ -787,6 +919,17 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
   }
   __syncthreads();
 
+  // A P macroblock has up to three candidate predictions. Share the
+  // analysis of its four 8x8 luma blocks between them.
+  unsigned classes = 0;
+  if (motion_quality) {
+    const int block = tid >> 3;
+    const int ofs = (block >> 1) * 128 + (block & 1) * 8;
+    const unsigned cls = luma_class<8>(sCurY + ofs, 16, tid & 7);
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+      classes |= __shfl_sync(0xffffffffu, cls, b * 8) << (2 * b);
+  }
   const int sad_limit = (mv && sad) ? sad[mvi] + 16 * q : 0x7fffffff;
   for (int k = 0; k < nper; k++) {
     const int mvx = (k < 3) ? sCandX[k] : dx[mvi * nper + k];
@@ -929,15 +1072,13 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       __syncthreads();
       /* Quant and per-coeff error run in parallel. Thread 0 adds the error in coefficient
        * order, so the distortion matches the serial sum. */
+      const int cls = blk < 4 ? (int)((classes >> (2 * blk)) & 3u) : -1;
+      int first, second;
+      quant_pair(a, b, tid, q, motion_quality, cls, first, second);
       const int lev_base = ((int)mvi * nper + k) * 384 + blk * 64;
       for (int i = tid; i < 64; i += 32) {
-      const float c = a[i];
-      const float mag = c < 0.f ? -c : c;
-      int l = (int)(mag / (float)qmul);
-      if (l == 0 && mag >= 1.80f * (float)q)
-        l = 1;
-        if (c < 0.f)
-          l = -l;
+        const float c = a[i];
+        const int l = i < 32 ? first : second;
         sLev[i] = l;
         levels[lev_base + i] = (short)l;
         const float rec = l == 0 ? 0.f : (float)(l > 0 ? l * qmul + qadd : l * qmul - qadd);
@@ -986,6 +1127,116 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       cbp_out[idx] = sCbp;
     }
   }
+}
+
+__constant__ unsigned char kPHeader[64];
+
+bool upload_p_headers(const unsigned char *headers) {
+  return cudaMemcpyToSymbol(kPHeader, headers, 64) == cudaSuccess;
+}
+
+struct SelectData {
+  float dist[3], intra;
+  int rate[3]; // (coefficient + header bits) << 6 | cbp, negative if unavailable
+  unsigned me, pred;
+};
+
+__device__ __forceinline__ unsigned pack_mv(int dx, int dy) {
+  return (unsigned short)dx | ((unsigned)dy << 16);
+}
+
+// At step t=x+2*y, left and top-right were chosen at t-1, top at t-2.
+// One warp can therefore reproduce the raster predictors without atomics.
+__global__ void p_select_kernel(int cols, int rows, const int *mv, const float *dist,
+                                const int *bits, const int *cbp, const float *intra,
+                                float lambda, int *which, PChoice *out,
+                                unsigned char *recon) {
+  // Each entry is consumed exactly once before the choice is written over it.
+  union Entry { SelectData in; PChoice result; };
+  __shared__ Entry data[kMaxSelectMB];
+  __shared__ int mvd[65];
+  const int y = threadIdx.x;
+  if (y <= 64)
+    mvd[y] = mvd_bits_dev(y);
+  for (int i = y; i < cols * rows; i += blockDim.x) {
+    int vx, vy;
+    rd_predict(mv, i, i % cols, i / cols, cols, vx, vy);
+    SelectData &d = data[i].in;
+    d.me = pack_mv(mv[2 * i], mv[2 * i + 1]);
+    d.pred = pack_mv(vx, vy);
+    d.intra = intra[i];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const int j = 3 * i + k, c = cbp[j];
+      d.dist[k] = dist[j];
+      d.rate[k] = bits[j] < 0 ? -1 : ((bits[j] + kPHeader[c]) << 6) | c;
+    }
+  }
+  __syncthreads();
+
+  unsigned last = 0, before = 0;
+  for (int t = 0; y < 32 && t < cols + 2 * (rows - 1); ++t) {
+    const int x = t - 2 * y;
+    const unsigned top = __shfl_up_sync(0xffffffffu, before, 1);
+    const unsigned tr = __shfl_up_sync(0xffffffffu, last, 1);
+    unsigned chosen = 0;
+    if (y < rows && (unsigned)x < (unsigned)cols) {
+      const int i = y * cols + x;
+      const SelectData &d = data[i].in;
+      const int px = y ? median3_dev((short)last, (short)top, (short)tr) : (short)last;
+      const int py = y ? median3_dev((short)(last >> 16), (short)(top >> 16), (short)(tr >> 16))
+                       : (short)(last >> 16);
+      float score = 1e30f;
+      int best = 0, pattern = 0;
+      #pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const unsigned v = k == 0 ? d.me : (k == 1 ? 0 : d.pred);
+        const int dx = (short)v, dy = (short)(v >> 16);
+        const int r = d.rate[k], c = r & 63;
+        const int rate = !v && !c ? 1 : (r >> 6) + mvd[min(abs(dx - px), 64)]
+                                                + mvd[min(abs(dy - py), 64)];
+        const float cost = __fadd_rn(d.dist[k], __fmul_rn(lambda, (float)rate));
+        if (r >= 0 && cost < score) {
+          score = cost;
+          best = k;
+          chosen = v;
+          pattern = c;
+        }
+      }
+      if (d.intra < score) {
+        best = 3;
+        pattern = 63;
+        chosen = 0;
+      }
+      data[i].result = {(short)chosen, (short)(chosen >> 16), (short)px, (short)py, best, pattern};
+    }
+    before = last;
+    last = chosen;
+  }
+  __syncthreads();
+
+  // Coalesced writes to the host choices and the same layout used by launch_recon.
+  const int count = cols * rows;
+  int *vectors = reinterpret_cast<int *>(recon + ((count + 3) & ~3));
+  int *patterns = vectors + 2 * count;
+  for (int i = y; i < count; i += blockDim.x) {
+    const PChoice p = data[i].result;
+    const bool inter = p.best != 3 && (p.dx || p.dy || p.cbp);
+    which[i] = inter ? p.best : -1;
+    recon[i] = p.best == 3 ? 1 : (inter ? 2 : 0);
+    vectors[2 * i] = p.dx;
+    vectors[2 * i + 1] = p.dy;
+    patterns[i] = p.cbp;
+    out[i] = p;
+  }
+}
+
+bool launch_p_select(int cols, int rows, const int *mv, const float *dist, const int *bits,
+                     const int *cbp, const float *intra, float lambda, int *which,
+                     PChoice *out, unsigned char *recon, cudaStream_t stream) {
+  p_select_kernel<<<1, 256, 0, stream>>>(cols, rows, mv, dist, bits, cbp, intra, lambda,
+                                         which, out, recon);
+  return cudaGetLastError() == cudaSuccess;
 }
 
 void upload_inter_rl_len(const void *bytes) {
@@ -1093,12 +1344,8 @@ __global__ void rd_trellis_kernel(const float *__restrict__ dct, const int *__re
   const int mvi = (int)blockIdx.x;
   const int tid = (int)threadIdx.x;
   const int k = which[mvi];
-  __shared__ int sh_cbp;
   __shared__ float sc[64], szp[65], sdist[128], sscore[64];
   __shared__ int scand[128], sncand[64], sneg[64], spos[64], sfrom[64], slev[64];
-  if (tid == 0)
-    sh_cbp = 0;
-  __syncthreads();
   if (k < 0) {
     if (tid == 0)
       cbp_out[mvi] = 0;
@@ -1128,9 +1375,10 @@ void launch_rd_inter(const unsigned char *cur_y, const unsigned char *ref_y,
                      const unsigned char *cur_v, const unsigned char *ref_v, int w, int h,
                      int stride, const int *dx, const int *dy, const int *mv, const int *sad,
                      int nmb, int nper, int q, float *dct, short *levels, float *dist, int *bits,
-                     int *cbp, cudaStream_t stream) {
+                     int *cbp, cudaStream_t stream, bool motion_quality) {
   rd_dct_kernel<<<nmb, 32, 0, stream>>>(cur_y, ref_y, cur_u, ref_u, cur_v, ref_v, w, h, stride,
-                                        dx, dy, mv, sad, nper, q, dct, levels, dist, bits, cbp);
+                                        dx, dy, mv, sad, nper, q, dct, levels, dist, bits, cbp,
+                                        motion_quality);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1163,24 +1411,36 @@ void launch_rd_gather(const float *dct, const int *which, int nmb, int nper, flo
 }
 
 __global__ void rd_gather_levels_kernel(const short *__restrict__ levels, const int *__restrict__ which,
-                                        int nper, short *__restrict__ out) {
+                                        int nper, short *__restrict__ out, const int *__restrict__ cbp,
+                                        short *__restrict__ mapped) {
   const int mvi = (int)blockIdx.x;
   const int k = which[mvi];
+  const int lane = (int)threadIdx.x;
   short *dst = out + (size_t)mvi * 384;
-  if (k < 0) {
-    for (int i = (int)threadIdx.x; i < 384; i += 32)
-      dst[i] = 0;
+  if (!mapped) {
+    for (int i = lane; i < 384; i += 32)
+      dst[i] = k < 0 ? 0 : levels[((size_t)mvi * nper + k) * 384 + i];
     return;
   }
-  const short *src = levels + ((size_t)mvi * nper + k) * 384;
-  for (int i = (int)threadIdx.x; i < 384; i += 32)
-    dst[i] = src[i];
+  if (k < 0)
+    return;
+  const size_t idx = (size_t)mvi * nper + k;
+  const int mask = cbp[idx];
+  /* Recon and VLC both gate every block on CBP. Uncoded storage stays untouched. */
+  for (int b = 0; b < 6; ++b) {
+    if (!(mask & (32 >> b)))
+      continue;
+    const int i = b * 64 + lane * 2;
+    const short2 pair = *reinterpret_cast<const short2 *>(levels + idx * 384 + i);
+    *reinterpret_cast<short2 *>(dst + i) = pair;
+    *reinterpret_cast<short2 *>(mapped + (size_t)mvi * 384 + i) = pair;
+  }
 }
 
-void launch_rd_gather_levels(const short *levels, const int *which, int nmb, int nper, short *out,
-                             cudaStream_t stream) {
-  rd_gather_levels_kernel<<<nmb, 32, 0, stream>>>(levels, which, nper, out);
-  CHECK_CUDA(cudaGetLastError());
+bool launch_rd_gather_levels(const short *levels, const int *which, int nmb, int nper, short *out,
+                             const int *cbp, short *mapped, cudaStream_t stream) {
+  rd_gather_levels_kernel<<<nmb, 32, 0, stream>>>(levels, which, nper, out, cbp, mapped);
+  return cudaGetLastError() == cudaSuccess;
 }
 
 #include "idct_dev.cuh"
@@ -1382,5 +1642,1234 @@ void launch_recon(const unsigned char *ref_y, const unsigned char *ref_u, const 
   CHECK_CUDA(cudaGetLastError());
 }
 
+__device__ unsigned bq_samp4(const unsigned char *p, int stride, int hx, int hy) {
+  if (!hx && !hy)
+    return load4(p);
+  if (hx && !hy)
+    return uavg2(load4(p), load4(p + 1));
+  if (!hx && hy)
+    return uavg2(load4(p), load4(p + stride));
+  return qavg4(load4(p), load4(p + 1), load4(p + stride), load4(p + stride + 1));
+}
+
+__device__ void bq_store4(unsigned char *dst, unsigned v) {
+  dst[0] = (unsigned char)v;
+  dst[1] = (unsigned char)(v >> 8);
+  dst[2] = (unsigned char)(v >> 16);
+  dst[3] = (unsigned char)(v >> 24);
+}
+
+/* Half-pel MC of one macroblock. Same rounding and chroma MV as copy_block_hp. */
+__device__ void bq_fill(unsigned char *py, unsigned char *pu, unsigned char *pv,
+                        const unsigned char *ry, const unsigned char *ru, const unsigned char *rv,
+                        int w, int h, int mx, int my, int dx, int dy, int tid) {
+  const int cw = w >> 1, ch = h >> 1;
+  const int hx = dx & 1, hy = dy & 1;
+  const int x0 = mx * 16 + (dx >> 1);
+  const int y0 = my * 16 + (dy >> 1);
+  const int uvdxy = (((dy & 1) << 1) | (dx & 1)) | (dy & 2) | ((dx & 2) >> 1);
+  const int uhx = uvdxy & 1, uhy = (uvdxy >> 1) & 1;
+  const int uvx = x0 >> 1, uvy = y0 >> 1;
+  const bool y_in = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
+  if (y_in) {
+    for (int word = tid; word < 64; word += 32) {
+      const int y = word >> 2;
+      const int x = (word & 3) * 4;
+      const unsigned char *p = ry + (y0 + y) * w + x0 + x;
+      unsigned v;
+      if (!hx && !hy)
+        v = load4(p);
+      else if (hx && !hy)
+        v = uavg2(load4(p), load4(p + 1));
+      else if (!hx && hy)
+        v = uavg2(load4(p), load4(p + w));
+      else
+        v = qavg4(load4(p), load4(p + 1), load4(p + w), load4(p + w + 1));
+      bq_store4(py + y * 16 + x, v);
+    }
+  } else {
+    for (int i = tid; i < 256; i += 32)
+      py[i] = (unsigned char)hp_sample(ry, w, w, h, x0 + (i & 15), y0 + (i >> 4), hx, hy);
+  }
+  const bool c_in = uvx >= 0 && uvy >= 0 && uvx + 8 + uhx <= cw && uvy + 8 + uhy <= ch;
+  if (c_in) {
+    for (int word = tid; word < 16; word += 32) {
+      const int y = word >> 1;
+      const int x = (word & 1) * 4;
+      const unsigned char *pu0 = ru + (uvy + y) * cw + uvx + x;
+      const unsigned char *pv0 = rv + (uvy + y) * cw + uvx + x;
+      const unsigned vu = bq_samp4(pu0, cw, uhx, uhy);
+      const unsigned vv = bq_samp4(pv0, cw, uhx, uhy);
+      const int i = y * 8 + x;
+      bq_store4(pu + i, vu);
+      bq_store4(pv + i, vv);
+    }
+  } else {
+    for (int i = tid; i < 64; i += 32) {
+      pu[i] = (unsigned char)hp_sample(ru, cw, cw, ch, uvx + (i & 7), uvy + (i >> 3), uhx, uhy);
+      pv[i] = (unsigned char)hp_sample(rv, cw, cw, ch, uvx + (i & 7), uvy + (i >> 3), uhx, uhy);
+    }
+  }
+  __syncthreads();
+}
+
+__device__ void bq_avg(unsigned char *dst, const unsigned char *src, int words, int tid) {
+  for (int i = tid; i < words; i += 32) {
+    const unsigned v = uavg2(load4(dst + i * 4), load4(src + i * 4));
+    bq_store4(dst + i * 4, v);
+  }
+}
+
+__constant__ int kDia4_dev[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+__constant__ unsigned char kMvdLenF1[33] = {1,  2,  3,  4,  6,  7,  7,  7,  9,  9,  9,
+                                            10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+                                            10, 10, 10, 11, 11, 11, 11, 11, 11, 12, 12};
+
+__device__ int mvd_bits_f1_dev(int v) {
+  if (v == 0)
+    return 1;
+  int a = v < 0 ? -v : v;
+  if (a > 32)
+    a = 32;
+  return (int)kMvdLenF1[a] + 1;
+}
+
+__device__ void direct_mv_dev(int colx, int coly, int trb, int trd, int ddx, int ddy,
+                              int &fx, int &fy, int &bx, int &by) {
+  if (trd < 1)
+    trd = 1;
+  fx = (colx * trb) / trd + ddx;
+  fy = (coly * trb) / trd + ddy;
+  bx = ddx ? fx - colx : (colx * (trb - trd)) / trd;
+  by = ddy ? fy - coly : (coly * (trb - trd)) / trd;
+}
+
+__device__ int sad_avg16_warp(const unsigned char shY[256], const unsigned char *__restrict__ fwd_y,
+                              const unsigned char *__restrict__ bwd_y, int w, int h, int mx, int my,
+                              int fdx, int fdy, int bdx, int bdy, int lane) {
+  const int fx = mx * 16 + (fdx >> 1), fy0 = my * 16 + (fdy >> 1);
+  const int bx = mx * 16 + (bdx >> 1), by0 = my * 16 + (bdy >> 1);
+  const int fhx = fdx & 1, fhy = fdy & 1, bhx = bdx & 1, bhy = bdy & 1;
+  const bool inside = fx >= 0 && fy0 >= 0 && fx + 16 + fhx <= w && fy0 + 16 + fhy <= h &&
+                      bx >= 0 && by0 >= 0 && bx + 16 + bhx <= w && by0 + 16 + bhy <= h;
+  int s = 0;
+  if (inside) {
+#pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+      const int word = lane + pass * 32;
+      const int y = word >> 2;
+      const int x = (word & 3) * 4;
+      const unsigned fw = bq_samp4(fwd_y + (fy0 + y) * w + fx + x, w, fhx, fhy);
+      const unsigned bw = bq_samp4(bwd_y + (by0 + y) * w + bx + x, w, bhx, bhy);
+      s += __vsadu4(load4(shY + word * 4), uavg2(fw, bw));
+    }
+  } else {
+    for (int i = lane; i < 256; i += 32) {
+      const int y = i >> 4, x = i & 15;
+      const int a = hp_sample(fwd_y, w, w, h, fx + x, fy0 + y, fhx, fhy);
+      const int b = hp_sample(bwd_y, w, w, h, bx + x, by0 + y, bhx, bhy);
+      const int d = (int)shY[i] - ((a + b + 1) >> 1);
+      s += d < 0 ? -d : d;
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    s += __shfl_xor_sync(0xffffffffu, s, o);
+  return s;
+}
+
+__device__ int letter_block_warp(const unsigned char shY[256], int lane) {
+  int mn = 255, mx = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int v = (int)shY[lane * 8 + i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const int omn = __shfl_xor_sync(0xffffffffu, mn, o);
+    const int omx = __shfl_xor_sync(0xffffffffu, mx, o);
+    if (omn < mn) mn = omn;
+    if (omx > mx) mx = omx;
+  }
+  if (mx - mn < 32)
+    return 0;
+  int near = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int v = (int)shY[lane * 8 + i];
+    if (v - mn <= 24 || mx - v <= 24)
+      near++;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    near += __shfl_xor_sync(0xffffffffu, near, o);
+  return near >= 192 ? 1 : 0;
+}
+
+__global__ void b_pre_skip_kernel(const unsigned char *__restrict__ cur_y,
+                                  const unsigned char *__restrict__ fwd_y,
+                                  const unsigned char *__restrict__ bwd_y, int w, int h,
+                                  const int *__restrict__ coloc_mv,
+                                  const unsigned char *__restrict__ coloc_skip, int trb, int trd,
+                                  int skip_sad, int *__restrict__ dir0_out,
+                                  unsigned char *__restrict__ ink_out,
+                                  unsigned char *__restrict__ cskip_out) {
+  const int mvi = (int)blockIdx.x;
+  const int lane = (int)threadIdx.x;
+  if (coloc_skip[mvi]) {
+    if (lane == 0) {
+      dir0_out[mvi] = 0;
+      ink_out[mvi] = 0;
+      cskip_out[mvi] = 1;
+    }
+    return;
+  }
+  __shared__ __align__(16) unsigned char shY[256];
+  const int mb_w = w >> 4;
+  const int mx = mvi % mb_w, my = mvi / mb_w;
+  const int bx = mx * 16, by = my * 16;
+  for (int i = lane; i < 256; i += 32)
+    shY[i] = cur_y[(by + (i >> 4)) * w + bx + (i & 15)];
+  __syncwarp();
+  int f0, f1, b0, b1;
+  direct_mv_dev(coloc_mv[mvi * 2], coloc_mv[mvi * 2 + 1], trb, trd, 0, 0, f0, f1, b0, b1);
+  const int d0 = sad_avg16_warp(shY, fwd_y, bwd_y, w, h, mx, my, f0, f1, b0, b1, lane);
+  int ink = 0, sk = 0;
+  if (d0 < skip_sad) {
+    ink = letter_block_warp(shY, lane);
+    if (!ink)
+      sk = 1;
+  }
+  if (lane == 0) {
+    dir0_out[mvi] = d0;
+    ink_out[mvi] = (unsigned char)ink;
+    cskip_out[mvi] = (unsigned char)sk;
+  }
+}
+
+__global__ void b_cand_kernel(const unsigned char *__restrict__ cur_y,
+                              const unsigned char *__restrict__ fwd_y,
+                              const unsigned char *__restrict__ bwd_y, int w, int h,
+                              const int *__restrict__ coloc_mv,
+                              const unsigned char *__restrict__ cskip,
+                              const int *__restrict__ dir0_in,
+                              const unsigned char *__restrict__ ink_in,
+                              const int *__restrict__ mv_fwd, const int *__restrict__ sad_fwd,
+                              const int *__restrict__ mv_bwd, const int *__restrict__ sad_bwd,
+                              int trb, int trd, int lambda, int *__restrict__ out_cand) {
+  const int mvi = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int fdx = mv_fwd[mvi * 2], fdy = mv_fwd[mvi * 2 + 1], sf = sad_fwd[mvi];
+  const int bdx = mv_bwd[mvi * 2], bdy = mv_bwd[mvi * 2 + 1], sb = sad_bwd[mvi];
+  const int d0 = dir0_in[mvi];
+  const int ink = (int)ink_in[mvi];
+  int *dst = out_cand + (size_t)mvi * 16;
+  if (cskip[mvi]) {
+    if (tid == 0) {
+      dst[0] = fdx; dst[1] = fdy; dst[2] = sf;
+      dst[3] = bdx; dst[4] = bdy; dst[5] = sb;
+      dst[6] = d0;  dst[7] = d0;  dst[8] = 0;   dst[9] = 0;
+      dst[10] = d0; dst[11] = fdx; dst[12] = fdy; dst[13] = bdx; dst[14] = bdy;
+      dst[15] = ink;
+    }
+    return;
+  }
+  __shared__ __align__(16) unsigned char shY[256];
+  __shared__ unsigned shFixed[64];
+  __shared__ int sh_dir, sh_ddx, sh_ddy, sh_moved;
+  __shared__ int sh_bi, sh_bfx, sh_bfy, sh_bbx, sh_bby;
+  __shared__ int cand_s[8], cand_x[8], cand_y[8];
+
+  const int mb_w = w >> 4;
+  const int mx = mvi % mb_w, my = mvi / mb_w;
+  const int bx = mx * 16, by = my * 16;
+  for (int i = tid; i < 256; i += 128)
+    shY[i] = cur_y[(by + (i >> 4)) * w + bx + (i & 15)];
+  if (tid == 0) {
+    sh_dir = d0 + ((lambda * 2) >> 3);
+    sh_ddx = 0;
+    sh_ddy = 0;
+  }
+  __syncthreads();
+
+  const int colx = coloc_mv[mvi * 2], coly = coloc_mv[mvi * 2 + 1];
+  for (int step = 0; step < 4; step++) {
+    const int nx = sh_ddx + kDia4_dev[warp][0];
+    const int ny = sh_ddy + kDia4_dev[warp][1];
+    int s = 0x7fffffff;
+    if (nx >= -32 && nx <= 31 && ny >= -32 && ny <= 31) {
+      int f0, f1, b0, b1;
+      direct_mv_dev(colx, coly, trb, trd, nx, ny, f0, f1, b0, b1);
+      s = sad_avg16_warp(shY, fwd_y, bwd_y, w, h, mx, my, f0, f1, b0, b1, lane) +
+          ((lambda * (mvd_bits_f1_dev(nx) + mvd_bits_f1_dev(ny))) >> 3);
+    }
+    if (lane == 0) {
+      cand_s[warp] = s;
+      cand_x[warp] = nx;
+      cand_y[warp] = ny;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int moved = 0;
+      for (int k = 0; k < 4; k++) {
+        if (cand_s[k] < sh_dir) {
+          sh_dir = cand_s[k];
+          sh_ddx = cand_x[k];
+          sh_ddy = cand_y[k];
+          moved = 1;
+        }
+      }
+      sh_moved = moved;
+    }
+    __syncthreads();
+    if (!sh_moved)
+      break;
+  }
+
+  if (warp == 0) {
+    const int bi0 = sad_avg16_warp(shY, fwd_y, bwd_y, w, h, mx, my, fdx, fdy, bdx, bdy, lane);
+    if (lane == 0) {
+      sh_bi = bi0;
+      sh_bfx = fdx;
+      sh_bfy = fdy;
+      sh_bbx = bdx;
+      sh_bby = bdy;
+    }
+  }
+  __syncthreads();
+
+  for (int side = 0; side < 2; side++) {
+    const int cx = side ? sh_bbx : sh_bfx;
+    const int cy = side ? sh_bby : sh_bfy;
+    const int fix_dx = side ? sh_bfx : sh_bbx;
+    const int fix_dy = side ? sh_bfy : sh_bby;
+    const unsigned char *fixed_ref = side ? fwd_y : bwd_y;
+    const unsigned char *var_ref = side ? bwd_y : fwd_y;
+    const int fx0 = bx + (fix_dx >> 1), fy0 = by + (fix_dy >> 1);
+    const int fhx = fix_dx & 1, fhy = fix_dy & 1;
+    const bool have_fixed = fx0 >= 0 && fy0 >= 0 && fx0 + 16 + fhx <= w && fy0 + 16 + fhy <= h;
+    if (have_fixed && tid < 64) {
+      const int y = tid >> 2, x = (tid & 3) * 4;
+      shFixed[tid] = bq_samp4(fixed_ref + (fy0 + y) * w + fx0 + x, w, fhx, fhy);
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 2; pass++) {
+      const int k8 = pass * 4 + warp;
+      const int nx = cx + kNb[k8][0];
+      const int ny = cy + kNb[k8][1];
+      const int vx0 = bx + (nx >> 1), vy0 = by + (ny >> 1);
+      const int vhx = nx & 1, vhy = ny & 1;
+      const bool var_in = vx0 >= 0 && vy0 >= 0 && vx0 + 16 + vhx <= w && vy0 + 16 + vhy <= h;
+      int s = 0;
+      if (have_fixed && var_in) {
+#pragma unroll
+        for (int wp = 0; wp < 2; wp++) {
+          const int word = lane + wp * 32;
+          const int y = word >> 2, x = (word & 3) * 4;
+          const unsigned vw = bq_samp4(var_ref + (vy0 + y) * w + vx0 + x, w, vhx, vhy);
+          s += __vsadu4(load4(shY + word * 4), uavg2(shFixed[word], vw));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+          s += __shfl_xor_sync(0xffffffffu, s, o);
+      } else {
+        s = side ? sad_avg16_warp(shY, fwd_y, bwd_y, w, h, mx, my, sh_bfx, sh_bfy, nx, ny, lane)
+                 : sad_avg16_warp(shY, fwd_y, bwd_y, w, h, mx, my, nx, ny, sh_bbx, sh_bby, lane);
+      }
+      if (lane == 0) {
+        cand_s[k8] = s;
+        cand_x[k8] = nx;
+        cand_y[k8] = ny;
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int bx_ = cx, by_ = cy;
+      for (int k8 = 0; k8 < 8; k8++) {
+        if (cand_s[k8] < sh_bi) {
+          sh_bi = cand_s[k8];
+          bx_ = cand_x[k8];
+          by_ = cand_y[k8];
+        }
+      }
+      if (side) {
+        sh_bbx = bx_;
+        sh_bby = by_;
+      } else {
+        sh_bfx = bx_;
+        sh_bfy = by_;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    dst[0] = fdx;    dst[1] = fdy;    dst[2] = sf;
+    dst[3] = bdx;    dst[4] = bdy;    dst[5] = sb;
+    dst[6] = d0;     dst[7] = sh_dir; dst[8] = sh_ddx; dst[9] = sh_ddy;
+    dst[10] = sh_bi; dst[11] = sh_bfx; dst[12] = sh_bfy; dst[13] = sh_bbx; dst[14] = sh_bby;
+    dst[15] = ink;
+  }
+}
+
+void launch_b_eval_cands(const unsigned char *cur_y, const unsigned char *cur_u,
+                         const unsigned char *cur_v, const unsigned char *fwd_y,
+                         const unsigned char *fwd_u, const unsigned char *fwd_v,
+                         const unsigned char *bwd_y, const unsigned char *bwd_u,
+                         const unsigned char *bwd_v, const int *mv_fwd_in, const int *sad_fwd_in,
+                         const int *mv_bwd_in, const int *sad_bwd_in, int *mv_tmp, int *sad_tmp,
+                         const int *coloc_mv, const unsigned char *coloc_skip, int *dir0_tmp,
+                         unsigned char *ink_tmp, unsigned char *cskip_tmp, int *out_cand,
+                         int nmb, int w, int h, int trb, int trd, int skip_sad, int lambda,
+                         cudaStream_t stream) {
+  if (nmb <= 0)
+    return;
+  b_pre_skip_kernel<<<nmb, 32, 0, stream>>>(cur_y, fwd_y, bwd_y, w, h, coloc_mv, coloc_skip, trb,
+                                            trd, skip_sad, dir0_tmp, ink_tmp, cskip_tmp);
+  launch_chroma_refine(cur_y, fwd_y, cur_u, fwd_u, cur_v, fwd_v, w, h, w, mv_fwd_in, sad_fwd_in,
+                       mv_tmp, sad_tmp, lambda, stream, cskip_tmp);
+  launch_chroma_refine(cur_y, bwd_y, cur_u, bwd_u, cur_v, bwd_v, w, h, w, mv_bwd_in, sad_bwd_in,
+                       mv_tmp + nmb * 2, sad_tmp + nmb, lambda, stream, cskip_tmp);
+  b_cand_kernel<<<nmb, 128, 0, stream>>>(cur_y, fwd_y, bwd_y, w, h, coloc_mv, cskip_tmp, dir0_tmp,
+                                         ink_tmp, mv_tmp, sad_tmp, mv_tmp + nmb * 2, sad_tmp + nmb,
+                                         trb, trd, lambda, out_cand);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+/* MVD predictors reset at every row. Stage one tile with the entire warp to
+ * avoid a chain of global reads in the serial, predictor-dependent step. */
+__global__ void b_select_kernel(const int *__restrict__ cand, const int *__restrict__ coloc_mv,
+                                const unsigned char *__restrict__ coloc_skip,
+                                GpuBackend::BChoice *__restrict__ out, int cols, int trb, int trd,
+                                int skip_sad, int lambda) {
+  const int row_start = (int)blockIdx.x * cols;
+  const int lane = (int)threadIdx.x;
+  __shared__ int data[32][16];
+  __shared__ int2 col[32];
+  __shared__ int skip[32];
+  __shared__ GpuBackend::BChoice chosen[32];
+  int fx = 0, fy = 0, bx = 0, by = 0;
+  for (int base = 0; base < cols; base += 32) {
+    const int n = min(32, cols - base);
+    const int start = row_start + base;
+    for (int j = lane; j < n * 16; j += 32)
+      data[j >> 4][j & 15] = cand[start * 16 + j];
+    if (lane < n) {
+      col[lane] = make_int2(coloc_mv[(start + lane) * 2], coloc_mv[(start + lane) * 2 + 1]);
+      skip[lane] = coloc_skip[start + lane];
+    }
+    __syncwarp();
+    if (!lane) {
+      for (int j = 0; j < n; ++j) {
+        GpuBackend::BChoice v = {};
+        if (!skip[j]) {
+          const int *c = data[j];
+          const int f = c[2] + ((lambda * (6 + mvd_bits_dev(c[0] - fx) + mvd_bits_dev(c[1] - fy))) >> 3);
+          const int b = c[5] + ((lambda * (5 + mvd_bits_dev(c[3] - bx) + mvd_bits_dev(c[4] - by))) >> 3);
+          const int bi = c[10] + ((lambda * (4 + mvd_bits_dev(c[11] - fx) + mvd_bits_dev(c[12] - fy)
+                                              + mvd_bits_dev(c[13] - bx) + mvd_bits_dev(c[14] - by))) >> 3);
+          /* Keep the CPU's strict tie order: direct, forward, backward, bi. */
+          v.mode = B_DIRECT;
+          v.cost = c[7] + ((lambda * 3) >> 3);
+          if (f < v.cost) { v.mode = B_FWD; v.cost = f; }
+          if (b < v.cost) { v.mode = B_BWD; v.cost = b; }
+          if (bi < v.cost) { v.mode = B_BI; v.cost = bi; }
+          if (c[6] < skip_sad && !c[15])
+            v.mode = B_SKIP;
+          if (v.mode == B_DIRECT) {
+            v.ddx = c[8]; v.ddy = c[9];
+          } else if (v.mode == B_FWD) {
+            v.dx = fx = c[0]; v.dy = fy = c[1];
+          } else if (v.mode == B_BWD) {
+            v.dx = bx = c[3]; v.dy = by = c[4];
+          } else if (v.mode == B_BI) {
+            v.dx = fx = c[11]; v.dy = fy = c[12];
+            v.dx2 = bx = c[13]; v.dy2 = by = c[14];
+          }
+        }
+        chosen[j] = v;
+      }
+    }
+    __syncwarp();
+    if (lane < n) {
+      GpuBackend::BChoice v = chosen[lane];
+      if (v.mode == B_DIRECT)
+        direct_mv_dev(col[lane].x, col[lane].y, trb, trd, v.ddx, v.ddy, v.dx, v.dy, v.dx2, v.dy2);
+      out[start + lane] = v;
+    }
+    __syncwarp();
+  }
+}
+
+bool launch_b_select(const int *cand, const int *coloc_mv, const unsigned char *coloc_skip,
+                     int *choices, int w, int h, int trb, int trd, int skip_sad, int lambda,
+                     cudaStream_t stream) {
+  b_select_kernel<<<h >> 4, 32, 0, stream>>>(cand, coloc_mv, coloc_skip,
+      reinterpret_cast<GpuBackend::BChoice *>(choices), w >> 4, trb, trd, skip_sad, lambda);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+__device__ void bq_fill_plane(unsigned char *py, unsigned char *pu, unsigned char *pv,
+                              const unsigned char *ry, const unsigned char *ru,
+                              const unsigned char *rv, int w, int h, int mx, int my, int dx, int dy,
+                              int idx80) {
+  const int cw = w >> 1, ch = h >> 1;
+  const int hx = dx & 1, hy = dy & 1;
+  const int x0 = mx * 16 + (dx >> 1);
+  const int y0 = my * 16 + (dy >> 1);
+  const int uvdxy = (((dy & 1) << 1) | (dx & 1)) | (dy & 2) | ((dx & 2) >> 1);
+  const int uhx = uvdxy & 1, uhy = (uvdxy >> 1) & 1;
+  const int uvx = x0 >> 1, uvy = y0 >> 1;
+  if (idx80 < 64) {
+    const int y = idx80 >> 2;
+    const int x = (idx80 & 3) * 4;
+    const bool y_in = x0 >= 0 && y0 >= 0 && x0 + 16 + hx <= w && y0 + 16 + hy <= h;
+    if (y_in) {
+      const unsigned v = bq_samp4(ry + (y0 + y) * w + x0 + x, w, hx, hy);
+      bq_store4(py + y * 16 + x, v);
+    } else {
+      for (int k = 0; k < 4; k++)
+        py[y * 16 + x + k] = (unsigned char)hp_sample(ry, w, w, h, x0 + x + k, y0 + y, hx, hy);
+    }
+  } else if (idx80 < 80) {
+    const int word = idx80 - 64;
+    const int y = word >> 1;
+    const int x = (word & 1) * 4;
+    const int i = y * 8 + x;
+    const bool c_in = uvx >= 0 && uvy >= 0 && uvx + 8 + uhx <= cw && uvy + 8 + uhy <= ch;
+    if (c_in) {
+      bq_store4(pu + i, bq_samp4(ru + (uvy + y) * cw + uvx + x, cw, uhx, uhy));
+      bq_store4(pv + i, bq_samp4(rv + (uvy + y) * cw + uvx + x, cw, uhx, uhy));
+    } else {
+      for (int k = 0; k < 4; k++) {
+        pu[i + k] = (unsigned char)hp_sample(ru, cw, cw, ch, uvx + x + k, uvy + y, uhx, uhy);
+        pv[i + k] = (unsigned char)hp_sample(rv, cw, cw, ch, uvx + x + k, uvy + y, uhx, uhy);
+      }
+    }
+  }
+}
+
+__global__ void b_quantize_kernel(const unsigned char *__restrict__ cur_y,
+                                  const unsigned char *__restrict__ cur_u,
+                                  const unsigned char *__restrict__ cur_v,
+                                  const unsigned char *__restrict__ fwd_y,
+                                  const unsigned char *__restrict__ fwd_u,
+                                  const unsigned char *__restrict__ fwd_v,
+                                  const unsigned char *__restrict__ bwd_y,
+                                  const unsigned char *__restrict__ bwd_u,
+                                  const unsigned char *__restrict__ bwd_v,
+                                  const int *__restrict__ cmd, short *__restrict__ levels,
+                                  int *__restrict__ cbp_out, int q, int w, int h, bool gpu_choice,
+                                  bool motion_quality) {
+  const int mvi = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int *mb = cmd + mvi * (gpu_choice ? sizeof(GpuBackend::BChoice) / sizeof(int) : 6);
+  const int mode = mb[0];
+  const int k = gpu_choice ? mvi : mb[1];
+  if (mode == B_SKIP || k < 0)
+    return;
+  __shared__ unsigned char py[256], ay[256], pu[64], au[64], pv[64], av[64];
+  __shared__ float sh_fa[6][64], sh_fb[6][64];
+  __shared__ int sh_cbp_bits[6];
+
+  const int mb_w = w >> 4;
+  const int mx = mvi % mb_w;
+  const int my = mvi / mb_w;
+  const int dx = mb[2];
+  const int dy = mb[3];
+  const int dx2 = mb[4];
+  const int dy2 = mb[5];
+  const bool bi = mode == B_DIRECT || mode == B_BI;
+  if (tid < 80) {
+    if (mode == B_BWD)
+      bq_fill_plane(py, pu, pv, bwd_y, bwd_u, bwd_v, w, h, mx, my, dx, dy, tid);
+    else
+      bq_fill_plane(py, pu, pv, fwd_y, fwd_u, fwd_v, w, h, mx, my, dx, dy, tid);
+  } else if (bi && tid < 160) {
+    bq_fill_plane(ay, au, av, bwd_y, bwd_u, bwd_v, w, h, mx, my, dx2, dy2, tid - 80);
+  }
+  __syncthreads();
+  if (bi) {
+    if (tid < 64)
+      bq_store4(py + tid * 4, uavg2(load4(py + tid * 4), load4(ay + tid * 4)));
+    else if (tid < 80) {
+      const int c = (tid - 64) * 4;
+      bq_store4(pu + c, uavg2(load4(pu + c), load4(au + c)));
+      bq_store4(pv + c, uavg2(load4(pv + c), load4(av + c)));
+    }
+    __syncthreads();
+  }
+
+  const int blk = tid >> 5;
+  const int lane = tid & 31;
+  float *fa = sh_fa[blk];
+  float *fb = sh_fb[blk];
+  const int cw = w >> 1;
+
+  if (blk < 4) {
+    const int ox = (blk & 1) * 8, oy = (blk >> 1) * 8;
+#pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+      const int i = lane + pass * 32;
+      const int ly = oy + (i >> 3);
+      const int lx = ox + (i & 7);
+      fa[i] = (float)cur_y[(my * 16 + ly) * w + mx * 16 + lx] - (float)py[ly * 16 + lx];
+    }
+  } else {
+    const unsigned char *cplane = blk == 4 ? cur_u : cur_v;
+    const unsigned char *pplane = blk == 4 ? pu : pv;
+#pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+      const int i = lane + pass * 32;
+      const int ly = i >> 3, lx = i & 7;
+      fa[i] = (float)cplane[(my * 8 + ly) * cw + mx * 8 + lx] - (float)pplane[i];
+    }
+  }
+  __syncwarp();
+#pragma unroll
+  for (int pass = 0; pass < 2; pass++) {
+    const int row = pass * 4 + (lane >> 3);
+    const int col = lane & 7;
+    float acc = 0.f;
+#pragma unroll
+    for (int n = 0; n < 8; n++)
+      acc += kC[col][n] * fa[row * 8 + n];
+    fb[row * 8 + col] = acc;
+  }
+  __syncwarp();
+#pragma unroll
+  for (int pass = 0; pass < 2; pass++) {
+    const int x = pass * 4 + (lane >> 3);
+    const int row = lane & 7;
+    float acc = 0.f;
+#pragma unroll
+    for (int n = 0; n < 8; n++)
+      acc += kC[row][n] * fb[n * 8 + x];
+    fa[row * 8 + x] = acc;
+  }
+  __syncwarp();
+
+  int cls = -1;
+  if (motion_quality && blk < 4) {
+    const int ofs = (my * 16 + (blk >> 1) * 8) * w + mx * 16 + (blk & 1) * 8;
+    cls = luma_class<32>(cur_y + ofs, w, lane);
+  }
+  int first, second;
+  quant_pair(fa, fb, lane, q, motion_quality, cls, first, second);
+  const short l0 = (short)max(-2048, min(first, 2047));
+  const short l1 = (short)max(-2048, min(second, 2047));
+  const int bit = __any_sync(0xffffffffu, ((int)l0 | (int)l1) != 0) ? (1 << (5 - blk)) : 0;
+  if (bit) {
+    short *out = levels + (size_t)k * 384 + blk * 64;
+    out[lane] = l0;
+    out[lane + 32] = l1;
+  }
+  if (lane == 0)
+    sh_cbp_bits[blk] = bit;
+  __syncthreads();
+  if (tid == 0)
+    cbp_out[k] = sh_cbp_bits[0] | sh_cbp_bits[1] | sh_cbp_bits[2] | sh_cbp_bits[3] |
+                 sh_cbp_bits[4] | sh_cbp_bits[5];
+}
+
+bool launch_b_quantize(const unsigned char *cur_y, const unsigned char *cur_u,
+                       const unsigned char *cur_v, const unsigned char *fwd_y,
+                       const unsigned char *fwd_u, const unsigned char *fwd_v,
+                       const unsigned char *bwd_y, const unsigned char *bwd_u,
+                       const unsigned char *bwd_v, const int *cmd, short *levels, int *cbp_out,
+                       int nmb, int q, int w, int h, cudaStream_t stream, bool gpu_choice,
+                       bool motion_quality) {
+  if (nmb <= 0 || q <= 0)
+    return false;
+  b_quantize_kernel<<<nmb, 192, 0, stream>>>(cur_y, cur_u, cur_v, fwd_y, fwd_u, fwd_v, bwd_y, bwd_u,
+                                            bwd_v, cmd, levels, cbp_out, q, w, h, gpu_choice,
+                                            motion_quality);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+template <typename SampleFn>
+__device__ unsigned char tri_sample_1c(int sw, int sh, int dw, int dh, int x, int yy,
+                                       float val_scale, SampleFn at) {
+  if (sw == dw && sh == dh) {
+    int iv = (int)((float)at(yy, x) * val_scale + 0.5f);
+    if (iv < 0) iv = 0;
+    if (iv > 255) iv = 255;
+    return (unsigned char)iv;
+  }
+  const float rx = fmaxf(1.0f, (float)sw / (float)dw);
+  const float ry = fmaxf(1.0f, (float)sh / (float)dh);
+  const float inv_rx = 1.0f / rx;
+  const float inv_ry = 1.0f / ry;
+  const float cx = ((x + 0.5f) * (float)sw) / (float)dw - 0.5f;
+  const float cy = ((yy + 0.5f) * (float)sh) / (float)dh - 0.5f;
+  int ix0 = (int)floorf(cx - rx) + 1;
+  int ix1 = (int)ceilf(cx + rx) - 1;
+  int iy0 = (int)floorf(cy - ry) + 1;
+  int iy1 = (int)ceilf(cy + ry) - 1;
+  if (ix0 < 0) ix0 = 0;
+  if (ix1 >= sw) ix1 = sw - 1;
+  if (ix1 < ix0) ix1 = ix0;
+  if (ix1 - ix0 > 15) ix1 = ix0 + 15;
+  if (iy0 < 0) iy0 = 0;
+  if (iy1 >= sh) iy1 = sh - 1;
+  if (iy1 < iy0) iy1 = iy0;
+
+  float wx[16];
+  float wxs = 0.0f;
+  const int nx = ix1 - ix0 + 1;
+  for (int i = 0; i < nx; i++) {
+    float w = 1.0f - fabsf((float)(ix0 + i) - cx) * inv_rx;
+    if (w < 0.0f) w = 0.0f;
+    wx[i] = w;
+    wxs += w;
+  }
+  if (wxs <= 0.0f) {
+    wx[0] = 1.0f;
+    wxs = 1.0f;
+  }
+
+  float acc = 0.0f, wys = 0.0f;
+  for (int iy = iy0; iy <= iy1; iy++) {
+    float wy = 1.0f - fabsf((float)iy - cy) * inv_ry;
+    if (wy <= 0.0f) continue;
+    float row = 0.0f;
+    for (int i = 0; i < nx; i++)
+      row += wx[i] * (float)at(iy, ix0 + i);
+    acc += wy * row;
+    wys += wy;
+  }
+  const float denom = wxs * (wys > 0.0f ? wys : 1.0f);
+  int iv = (int)(acc * (val_scale / denom) + 0.5f);
+  if (iv < 0) iv = 0;
+  if (iv > 255) iv = 255;
+  return (unsigned char)iv;
+}
+
+template <typename PairFn>
+__device__ void tri_sample_uv(int sw, int sh, int dw, int dh, int x, int yy, float val_scale,
+                              PairFn at, unsigned char &ou, unsigned char &ov) {
+  if (sw == dw && sh == dh) {
+    int u0, v0;
+    at(yy, x, u0, v0);
+    int iu = (int)((float)u0 * val_scale + 0.5f);
+    int iv = (int)((float)v0 * val_scale + 0.5f);
+    ou = (unsigned char)(iu < 0 ? 0 : (iu > 255 ? 255 : iu));
+    ov = (unsigned char)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+    return;
+  }
+  const float rx = fmaxf(1.0f, (float)sw / (float)dw);
+  const float ry = fmaxf(1.0f, (float)sh / (float)dh);
+  const float inv_rx = 1.0f / rx;
+  const float inv_ry = 1.0f / ry;
+  const float cx = ((x + 0.5f) * (float)sw) / (float)dw - 0.5f;
+  const float cy = ((yy + 0.5f) * (float)sh) / (float)dh - 0.5f;
+  int ix0 = (int)floorf(cx - rx) + 1;
+  int ix1 = (int)ceilf(cx + rx) - 1;
+  int iy0 = (int)floorf(cy - ry) + 1;
+  int iy1 = (int)ceilf(cy + ry) - 1;
+  if (ix0 < 0) ix0 = 0;
+  if (ix1 >= sw) ix1 = sw - 1;
+  if (ix1 < ix0) ix1 = ix0;
+  if (ix1 - ix0 > 15) ix1 = ix0 + 15;
+  if (iy0 < 0) iy0 = 0;
+  if (iy1 >= sh) iy1 = sh - 1;
+  if (iy1 < iy0) iy1 = iy0;
+
+  float wx[16];
+  float wxs = 0.0f;
+  const int nx = ix1 - ix0 + 1;
+  for (int i = 0; i < nx; i++) {
+    float w = 1.0f - fabsf((float)(ix0 + i) - cx) * inv_rx;
+    if (w < 0.0f) w = 0.0f;
+    wx[i] = w;
+    wxs += w;
+  }
+  if (wxs <= 0.0f) {
+    wx[0] = 1.0f;
+    wxs = 1.0f;
+  }
+
+  float accu = 0.0f, accv = 0.0f, wys = 0.0f;
+  for (int iy = iy0; iy <= iy1; iy++) {
+    float wy = 1.0f - fabsf((float)iy - cy) * inv_ry;
+    if (wy <= 0.0f) continue;
+    float ru = 0.0f, rv = 0.0f;
+    for (int i = 0; i < nx; i++) {
+      int u0, v0;
+      at(iy, ix0 + i, u0, v0);
+      ru += wx[i] * (float)u0;
+      rv += wx[i] * (float)v0;
+    }
+    accu += wy * ru;
+    accv += wy * rv;
+    wys += wy;
+  }
+  const float s = val_scale / (wxs * (wys > 0.0f ? wys : 1.0f));
+  int iu = (int)(accu * s + 0.5f);
+  int iv = (int)(accv * s + 0.5f);
+  ou = (unsigned char)(iu < 0 ? 0 : (iu > 255 ? 255 : iu));
+  ov = (unsigned char)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+}
+
+__global__ void nv12_down_kernel(const unsigned char *__restrict__ y, int ypitch,
+                                 const unsigned char *__restrict__ uv, int uvpitch, int sw, int sh,
+                                 unsigned char *__restrict__ dsty, unsigned char *__restrict__ dstu,
+                                 unsigned char *__restrict__ dstv, int dw, int dh, bool p010) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int yy = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (dsty && x < dw && yy < dh) {
+    if (p010) {
+      dsty[yy * dw + x] = tri_sample_1c(sw, sh, dw, dh, x, yy, 1.0f / 256.0f,
+                                        [&](int r, int c) {
+                                          return (int)__ldg((const unsigned short *)(y + (size_t)r * ypitch + c * 2));
+                                        });
+    } else {
+      dsty[yy * dw + x] = tri_sample_1c(sw, sh, dw, dh, x, yy, 1.0f, [&](int r, int c) {
+        return (int)__ldg(y + (size_t)r * ypitch + c);
+      });
+    }
+  }
+  const int cw = dw >> 1, ch = dh >> 1;
+  const int scw = sw >> 1, sch = sh >> 1;
+  if (x < cw && yy < ch) {
+    unsigned char u, v;
+    if (p010) {
+      tri_sample_uv(scw, sch, cw, ch, x, yy, 1.0f / 256.0f,
+                    [&](int r, int c, int &u0, int &v0) {
+                      const uint32_t pk = __ldg((const uint32_t *)(uv + (size_t)r * uvpitch + c * 4));
+                      u0 = (int)(pk & 0xFFFFu);
+                      v0 = (int)(pk >> 16);
+                    },
+                    u, v);
+    } else {
+      tri_sample_uv(scw, sch, cw, ch, x, yy, 1.0f,
+                    [&](int r, int c, int &u0, int &v0) {
+                      const unsigned short pk =
+                          __ldg((const unsigned short *)(uv + (size_t)r * uvpitch + c * 2));
+                      u0 = (int)(pk & 0xFFu);
+                      v0 = (int)(pk >> 8);
+                    },
+                    u, v);
+    }
+    dstu[yy * cw + x] = u;
+    dstv[yy * cw + x] = v;
+  }
+}
+
+__global__ void i420_down_kernel(const unsigned char *__restrict__ y, int ypitch,
+                                 const unsigned char *__restrict__ u, int upitch,
+                                 const unsigned char *__restrict__ v, int vpitch, int sw, int sh,
+                                 unsigned char *__restrict__ dsty, unsigned char *__restrict__ dstu,
+                                 unsigned char *__restrict__ dstv, int dw, int dh, bool p10) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int yy = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (dsty && x < dw && yy < dh) {
+    if (p10) {
+      dsty[yy * dw + x] = tri_sample_1c(sw, sh, dw, dh, x, yy, 0.25f, [&](int r, int c) {
+        return (int)__ldg((const unsigned short *)(y + (size_t)r * ypitch + c * 2));
+      });
+    } else {
+      dsty[yy * dw + x] = tri_sample_1c(sw, sh, dw, dh, x, yy, 1.0f, [&](int r, int c) {
+        return (int)__ldg(y + (size_t)r * ypitch + c);
+      });
+    }
+  }
+  const int cw = dw >> 1, ch = dh >> 1;
+  const int scw = sw >> 1, sch = sh >> 1;
+  if (x < cw && yy < ch) {
+    if (p10) {
+      dstu[yy * cw + x] = tri_sample_1c(scw, sch, cw, ch, x, yy, 0.25f, [&](int r, int c) {
+        return (int)__ldg((const unsigned short *)(u + (size_t)r * upitch + c * 2));
+      });
+      dstv[yy * cw + x] = tri_sample_1c(scw, sch, cw, ch, x, yy, 0.25f, [&](int r, int c) {
+        return (int)__ldg((const unsigned short *)(v + (size_t)r * vpitch + c * 2));
+      });
+    } else {
+      dstu[yy * cw + x] = tri_sample_1c(scw, sch, cw, ch, x, yy, 1.0f, [&](int r, int c) {
+        return (int)__ldg(u + (size_t)r * upitch + c);
+      });
+      dstv[yy * cw + x] = tri_sample_1c(scw, sch, cw, ch, x, yy, 1.0f, [&](int r, int c) {
+        return (int)__ldg(v + (size_t)r * vpitch + c);
+      });
+    }
+  }
+}
+
+// Separable Lanczos3 on luma. For each destination position store the
+// first source index followed by its normalized weights. The table is
+// tap-major so adjacent threads fetch adjacent weights in the X pass.
+__global__ void lanczos_table(float *table, int src, int dst, int taps) {
+  const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= dst)
+    return;
+  const float scale = (float)src / dst;
+  const float radius = fmaxf(1.f, scale);
+  const float center = (i + .5f) * scale - .5f;
+  const int first = (int)floorf(center - 3.f * radius) + 1;
+  table[i] = (float)first;
+  float sum = 0.f;
+  for (int k = 0; k < taps; ++k) {
+    const float d = fabsf((first + k - center) / radius);
+    const float t = d * 3.14159265f;
+    const float weight = d >= 3.f ? 0.f : (d < 1.e-5f ? 1.f :
+                         3.f * sinpif(d) * sinpif(d / 3.f) / (t * t));
+    table[(k + 1) * dst + i] = weight;
+    sum += weight;
+  }
+  for (int k = 0; k < taps; ++k)
+    table[(k + 1) * dst + i] /= sum;
+}
+
+template <typename Sample>
+__global__ void lanczos_vertical(const unsigned char *__restrict__ src, int pitch,
+                                 float *__restrict__ tmp, int sw, int sh, int dh,
+                                 const float *__restrict__ weights, int taps, float norm) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (x >= sw || y >= dh)
+    return;
+  const int first = (int)weights[y];
+  float acc = 0.f;
+#pragma unroll 4
+  for (int k = 0; k < taps; ++k) {
+    const int row = max(0, min(sh - 1, first + k));
+    const Sample *p = (const Sample *)(src + (size_t)row * pitch);
+    acc += (float)p[x] * weights[(k + 1) * dh + y];
+  }
+  tmp[y * sw + x] = acc * norm;
+}
+
+__global__ void lanczos_horizontal(const float *__restrict__ tmp, float *__restrict__ dst,
+                                   int sw, int dw, int dh, const float *__restrict__ weights, int taps) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (x >= dw || y >= dh)
+    return;
+  const int first = (int)weights[x];
+  const float *p = tmp + y * sw;
+  float acc = 0.f;
+#pragma unroll 4
+  for (int k = 0; k < taps; ++k)
+    acc += p[max(0, min(sw - 1, first + k))] * weights[(k + 1) * dw + x];
+  dst[y * dw + x] = acc;
+}
+
+__global__ void detail_y_kernel(const float *__restrict__ src, unsigned char *__restrict__ dst,
+                                 int w, int h, bool sharp) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (x >= w || y >= h)
+    return;
+  const float c = src[y * w + x];
+  float corrected = c;
+  if (sharp) {
+    // 5x5 binomial blur at the destination scale. Preserve fractional
+    // precision until the final byte conversion. Suppress boost on fine
+    // grain and taper it above 21 levels to limit halos at hard edges.
+    float sum = 0.f;
+#pragma unroll
+    for (int j = -2; j <= 2; ++j) {
+      const float *p = src + max(0, min(h - 1, y + j)) * w;
+      const float inner = p[max(0, x - 1)] + p[min(w - 1, x + 1)];
+      const float outer = p[max(0, x - 2)] + p[min(w - 1, x + 2)];
+      sum += (outer + 4 * inner + 6 * p[x]) * (j == 0 ? 6 : (abs(j) == 1 ? 4 : 1));
+    }
+    const float diff = (c - sum * (1.f / 256.f)) * .45f;
+    const float mag = fabsf(diff);
+    const float boost = fminf(mag, 21.f) + fmaxf(0.f, mag - 21.f) * .25f;
+    corrected += copysignf(boost * __saturatef(mag * .8f), diff);
+  }
+  const int o = __float2int_rn(corrected);
+  dst[y * w + x] = (unsigned char)max(0, min(255, o));
+}
+
+__global__ void unsharp_y_kernel(const unsigned char *src, unsigned char *dst, int w, int h) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (x >= w || y >= h)
+    return;
+  const int k[3][3] = {{1, 2, 1}, {2, 4, 2}, {1, 2, 1}};
+  int acc = 0;
+  for (int dy = -1; dy <= 1; dy++) {
+    int yy = y + dy;
+    if (yy < 0) yy = 0;
+    if (yy >= h) yy = h - 1;
+    for (int dx = -1; dx <= 1; dx++) {
+      int xx = x + dx;
+      if (xx < 0) xx = 0;
+      if (xx >= w) xx = w - 1;
+      acc += k[dy + 1][dx + 1] * (int)src[yy * w + xx];
+    }
+  }
+  const int c = (int)src[y * w + x];
+  const int blur = (acc + 8) >> 4;
+  int o = c + (int)(0.18f * (float)(c - blur) + (c >= blur ? 0.5f : -0.5f));
+  if (o < 0) o = 0;
+  if (o > 255) o = 255;
+  dst[y * w + x] = (unsigned char)o;
+}
+
 }  // namespace cuda
+
+// Each decoder uses one stream for all its slots. The temporary planes
+// can be reused as soon as the next scale starts on that same stream.
+struct LumaScale {
+  float *data = nullptr;
+  int sw = 0, sh = 0, dw = 0, dh = 0;
+};
+
+LumaScale g_nv12_luma, g_i420_luma;
+
+static bool scale_luma(LumaScale &s, cudaStream_t stream, const unsigned char *src, int pitch,
+                       int sw, int sh, int dw, int dh, bool high, float norm, bool sharp,
+                       unsigned char *dst) {
+  const int tx = sw > dw ? (6 * sw + dw - 1) / dw : 6;
+  const int ty = sh > dh ? (6 * sh + dh - 1) / dh : 6;
+  const size_t nx = (size_t)(tx + 1) * dw;
+  const size_t ny = (size_t)(ty + 1) * dh;
+  if (!s.data || s.sw != sw || s.sh != sh || s.dw != dw || s.dh != dh) {
+    cudaFree(s.data);
+    s = {};
+    const size_t count = nx + ny + (size_t)(sw + dw) * dh;
+    if (cudaMalloc(&s.data, count * sizeof(float)) != cudaSuccess)
+      return false;
+    cuda::lanczos_table<<<(dw + 127) / 128, 128, 0, stream>>>(s.data, sw, dw, tx);
+    cuda::lanczos_table<<<(dh + 127) / 128, 128, 0, stream>>>(s.data + nx, sh, dh, ty);
+    if (cudaGetLastError() != cudaSuccess)
+      return false;
+    s.sw = sw;
+    s.sh = sh;
+    s.dw = dw;
+    s.dh = dh;
+  }
+  float *tmp = s.data + nx + ny;
+  float *scaled = tmp + (size_t)sw * dh;
+  dim3 block(32, 8);
+  dim3 vertical((sw + 31) / 32, (dh + 7) / 8);
+  dim3 grid((dw + 31) / 32, (dh + 7) / 8);
+  if (high)
+    cuda::lanczos_vertical<unsigned short><<<vertical, block, 0, stream>>>(
+        src, pitch, tmp, sw, sh, dh, s.data + nx, ty, norm);
+  else
+    cuda::lanczos_vertical<unsigned char><<<vertical, block, 0, stream>>>(
+        src, pitch, tmp, sw, sh, dh, s.data + nx, ty, 1.f);
+  cuda::lanczos_horizontal<<<grid, block, 0, stream>>>(tmp, scaled, sw, dw, dh, s.data, tx);
+  cuda::detail_y_kernel<<<grid, block, 0, stream>>>(scaled, dst, dw, dh, sharp);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+constexpr int kScaleSlots = 4;
+
+struct Nv12Slot {
+  unsigned char *d_i420 = nullptr, *d_sharp = nullptr, *h = nullptr;
+  cudaEvent_t src_ev = nullptr;
+  cudaEvent_t ev = nullptr;
+  int dw = 0, dh = 0;
+};
+
+struct I420Slot {
+  unsigned char *h_src = nullptr, *d_src = nullptr;
+  unsigned char *d_i420 = nullptr, *d_sharp = nullptr, *h = nullptr;
+  cudaEvent_t ev = nullptr;
+  size_t src_cap = 0;
+  int dw = 0, dh = 0;
+};
+
+Nv12Slot g_nv12[kScaleSlots];
+I420Slot g_i420[kScaleSlots];
+cudaStream_t g_nv12_stream = nullptr;
+cudaStream_t g_i420_stream = nullptr;
+
+int cuda_bind_primary() {
+  if (cudaSetDevice(0) != cudaSuccess)
+    return 0;
+  return cudaFree(nullptr) == cudaSuccess ? 1 : 0;
+}
+
+bool nv12_slot_fit(Nv12Slot &s, int dw, int dh) {
+  if (s.dw >= dw && s.dh >= dh && s.d_i420 && s.h)
+    return true;
+  cudaFree(s.d_i420);
+  cudaFree(s.d_sharp);
+  cudaFreeHost(s.h);
+  s.d_i420 = s.d_sharp = s.h = nullptr;
+  s.dw = s.dh = 0;
+  const size_t ysz = (size_t)dw * (size_t)dh;
+  const size_t fsz = ysz + ysz / 2;
+  if (!s.src_ev && cudaEventCreateWithFlags(&s.src_ev, cudaEventDisableTiming) != cudaSuccess)
+    return false;
+  if (!s.ev && cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming) != cudaSuccess)
+    return false;
+  if (cudaMalloc(&s.d_sharp, ysz) != cudaSuccess || cudaMalloc(&s.d_i420, fsz) != cudaSuccess ||
+      cudaHostAlloc(&s.h, fsz, cudaHostAllocDefault) != cudaSuccess)
+    return false;
+  s.dw = dw;
+  s.dh = dh;
+  return true;
+}
+
+bool i420_slot_fit(I420Slot &s, size_t sfsz, int dw, int dh) {
+  if (s.src_cap >= sfsz && s.dw >= dw && s.dh >= dh && s.h_src && s.d_src && s.d_i420 && s.h)
+    return true;
+  cudaFree(s.d_src);
+  cudaFree(s.d_i420);
+  cudaFree(s.d_sharp);
+  cudaFreeHost(s.h_src);
+  cudaFreeHost(s.h);
+  s.d_src = s.d_i420 = s.d_sharp = s.h_src = s.h = nullptr;
+  s.src_cap = 0;
+  s.dw = s.dh = 0;
+  const size_t dysz = (size_t)dw * (size_t)dh;
+  const size_t dfsz = dysz + dysz / 2;
+  if (!s.ev && cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming) != cudaSuccess)
+    return false;
+  if (cudaHostAlloc(&s.h_src, sfsz, cudaHostAllocWriteCombined) != cudaSuccess ||
+      cudaMalloc(&s.d_src, sfsz) != cudaSuccess || cudaMalloc(&s.d_sharp, dysz) != cudaSuccess ||
+      cudaMalloc(&s.d_i420, dfsz) != cudaSuccess ||
+      cudaHostAlloc(&s.h, dfsz, cudaHostAllocDefault) != cudaSuccess)
+    return false;
+  s.src_cap = sfsz;
+  s.dw = dw;
+  s.dh = dh;
+  return true;
+}
+
+int cuda_nv12_launch(int slot, void *src_stream, const void *y_dev, int y_pitch,
+                     const void *uv_dev, int uv_pitch, int sw, int sh, int dw, int dh,
+                     bool sharp, bool adaptive, bool p010, unsigned char *dst, unsigned char *device) {
+  const int min_pitch = p010 ? sw * 2 : sw;
+  if (slot < 0 || slot >= kScaleSlots || !y_dev || !uv_dev || sw < 2 || sh < 2 || dw < 2 ||
+      dh < 2 || (dw & 1) || (dh & 1) || y_pitch < min_pitch || uv_pitch < min_pitch)
+    return 0;
+  if (!g_nv12_stream && cudaStreamCreateWithFlags(&g_nv12_stream, cudaStreamNonBlocking) != cudaSuccess)
+    return 0;
+  Nv12Slot &s = g_nv12[slot];
+  if (!nv12_slot_fit(s, dw, dh))
+    return 0;
+  if (cudaEventRecord(s.src_ev, (cudaStream_t)src_stream) != cudaSuccess ||
+      cudaStreamWaitEvent(g_nv12_stream, s.src_ev, 0) != cudaSuccess)
+    return 0;
+  const size_t ysz = (size_t)dw * (size_t)dh;
+  const size_t csz = ysz / 4;
+  const size_t fsz = ysz + 2 * csz;
+  unsigned char *d_y = device ? device : s.d_i420;
+  unsigned char *d_u = d_y + ysz;
+  unsigned char *d_v = d_u + csz;
+  dim3 block(16, 16);
+  dim3 grid((dw + 15) / 16, (dh + 15) / 16);
+  const bool detail = adaptive && (sw > dw || sh > dh);
+  if (detail && !scale_luma(g_nv12_luma, g_nv12_stream, (const unsigned char *)y_dev, y_pitch, sw, sh,
+                             dw, dh, p010, 1.f / 256.f, sharp, d_y)) {
+    cudaStreamSynchronize(g_nv12_stream);
+    return 0;
+  }
+  if (detail)
+    grid = dim3((dw / 2 + 15) / 16, (dh / 2 + 15) / 16);
+  cuda::nv12_down_kernel<<<grid, block, 0, g_nv12_stream>>>(
+      (const unsigned char *)y_dev, y_pitch, (const unsigned char *)uv_dev, uv_pitch, sw, sh,
+      detail ? nullptr : (sharp ? s.d_sharp : d_y), d_u, d_v, dw, dh, p010);
+  if (sharp && !detail)
+    cuda::unsharp_y_kernel<<<grid, block, 0, g_nv12_stream>>>(s.d_sharp, d_y, dw, dh);
+  if (cudaGetLastError() != cudaSuccess ||
+      cudaMemcpyAsync(dst ? dst : s.h, d_y, fsz, cudaMemcpyDeviceToHost, g_nv12_stream) != cudaSuccess ||
+      cudaEventRecord(s.ev, g_nv12_stream) != cudaSuccess) {
+    cudaStreamSynchronize(g_nv12_stream);
+    return 0;
+  }
+  (void)cudaStreamQuery(g_nv12_stream);
+  return 1;
+}
+
+int cuda_nv12_wait(int slot) {
+  if (slot < 0 || slot >= kScaleSlots || !g_nv12[slot].ev)
+    return 0;
+  return cudaEventSynchronize(g_nv12[slot].ev) == cudaSuccess ? 1 : 0;
+}
+
+const unsigned char *cuda_nv12_data(int slot) {
+  if (slot < 0 || slot >= kScaleSlots)
+    return nullptr;
+  return g_nv12[slot].h;
+}
+
+static void copy_rows(unsigned char *dst, int dpitch, const unsigned char *src, int spitch, int w,
+                      int h) {
+  if (dpitch == w && spitch == w) {
+    std::memcpy(dst, src, (size_t)w * (size_t)h);
+    return;
+  }
+  for (int r = 0; r < h; r++)
+    std::memcpy(dst + (size_t)r * dpitch, src + (size_t)r * spitch, (size_t)w);
+}
+
+int cuda_i420_launch(int slot, const unsigned char *y, int y_pitch, const unsigned char *u,
+                     int u_pitch, const unsigned char *v, int v_pitch, int sw, int sh, int dw,
+                     int dh, bool sharp, bool adaptive, bool p10, unsigned char *dst, unsigned char *device) {
+  if (slot < 0 || slot >= kScaleSlots || !y || !u || !v || sw < 2 || sh < 2 || dw < 2 || dh < 2 ||
+      (sw & 1) || (sh & 1) || (dw & 1) || (dh & 1))
+    return 0;
+  if (!g_i420_stream && cudaStreamCreateWithFlags(&g_i420_stream, cudaStreamNonBlocking) != cudaSuccess)
+    return 0;
+  const int bpp = p10 ? 2 : 1;
+  const int scw = sw >> 1, sch = sh >> 1;
+  const size_t sysz = (size_t)sw * (size_t)sh * bpp;
+  const size_t scsz = (size_t)scw * (size_t)sch * bpp;
+  const size_t sfsz = sysz + 2 * scsz;
+  I420Slot &s = g_i420[slot];
+  if (!i420_slot_fit(s, sfsz, dw, dh))
+    return 0;
+  copy_rows(s.h_src, sw * bpp, y, y_pitch, sw * bpp, sh);
+  copy_rows(s.h_src + sysz, scw * bpp, u, u_pitch, scw * bpp, sch);
+  copy_rows(s.h_src + sysz + scsz, scw * bpp, v, v_pitch, scw * bpp, sch);
+
+  const size_t dysz = (size_t)dw * (size_t)dh;
+  const size_t dcsz = dysz / 4;
+  const size_t dfsz = dysz + 2 * dcsz;
+  unsigned char *d_y = device ? device : s.d_i420;
+  unsigned char *d_u = d_y + dysz;
+  unsigned char *d_v = d_u + dcsz;
+  if (cudaMemcpyAsync(s.d_src, s.h_src, sfsz, cudaMemcpyHostToDevice, g_i420_stream) != cudaSuccess)
+    return 0;
+  dim3 block(16, 16);
+  dim3 grid((dw + 15) / 16, (dh + 15) / 16);
+  const bool detail = adaptive && (sw > dw || sh > dh);
+  if (detail && !scale_luma(g_i420_luma, g_i420_stream, s.d_src, sw * bpp, sw, sh,
+                             dw, dh, p10, .25f, sharp, d_y)) {
+    cudaStreamSynchronize(g_i420_stream);
+    return 0;
+  }
+  if (detail)
+    grid = dim3((dw / 2 + 15) / 16, (dh / 2 + 15) / 16);
+  cuda::i420_down_kernel<<<grid, block, 0, g_i420_stream>>>(
+      s.d_src, sw * bpp, s.d_src + sysz, scw * bpp, s.d_src + sysz + scsz, scw * bpp, sw, sh,
+      detail ? nullptr : (sharp ? s.d_sharp : d_y), d_u, d_v, dw, dh, p10);
+  if (sharp && !detail)
+    cuda::unsharp_y_kernel<<<grid, block, 0, g_i420_stream>>>(s.d_sharp, d_y, dw, dh);
+  if (cudaGetLastError() != cudaSuccess ||
+      cudaMemcpyAsync(dst ? dst : s.h, d_y, dfsz, cudaMemcpyDeviceToHost, g_i420_stream) != cudaSuccess ||
+      cudaEventRecord(s.ev, g_i420_stream) != cudaSuccess) {
+    cudaStreamSynchronize(g_i420_stream);
+    return 0;
+  }
+  (void)cudaStreamQuery(g_i420_stream);
+  return 1;
+}
+
+int cuda_i420_wait(int slot) {
+  if (slot < 0 || slot >= kScaleSlots || !g_i420[slot].ev)
+    return 0;
+  return cudaEventSynchronize(g_i420[slot].ev) == cudaSuccess ? 1 : 0;
+}
+
+const unsigned char *cuda_i420_data(int slot) {
+  if (slot < 0 || slot >= kScaleSlots)
+    return nullptr;
+  return g_i420[slot].h;
+}
+
 }  // namespace xvidgpu

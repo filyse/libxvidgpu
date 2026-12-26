@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 # CMP0104: require explicit CUDA architectures (set early so CUDA targets get it)
 cmake_policy(SET CMP0104 NEW)
-project(libxvidgpu VERSION 0.36.2 LANGUAGES CXX)
+project(libxvidgpu VERSION 0.41.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,7 +49,29 @@ target_include_directories(xvidgpu PUBLIC
   $<INSTALL_INTERFACE:include>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/gpu
 )
-target_compile_definitions(xvidgpu PRIVATE XVIDGPU_EXPORTS)
+target_compile_definitions(xvidgpu PRIVATE XVIDGPU_EXPORTS
+  $<$<COMPILE_LANGUAGE:CXX>:XVIDGPU_VERSION="${PROJECT_VERSION}">)
+target_sources(xvidgpu PRIVATE src/simd_avx2.cpp)
+if(MSVC)
+  set_source_files_properties(src/simd_avx2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+endif()
+set(XVIDGPU_FFMPEG_ROOT "C:/FFmpeg" CACHE PATH "Shared FFmpeg SDK with include, lib and bin")
+if(EXISTS "${XVIDGPU_FFMPEG_ROOT}/include/libavcodec/avcodec.h" AND
+   EXISTS "${XVIDGPU_FFMPEG_ROOT}/lib/avcodec.lib")
+  target_sources(xvidgpu PRIVATE src/lavc_source.cpp)
+  target_include_directories(xvidgpu PRIVATE "${XVIDGPU_FFMPEG_ROOT}/include")
+  target_link_libraries(xvidgpu PRIVATE
+    "${XVIDGPU_FFMPEG_ROOT}/lib/avformat.lib"
+    "${XVIDGPU_FFMPEG_ROOT}/lib/avcodec.lib"
+    "${XVIDGPU_FFMPEG_ROOT}/lib/avutil.lib"
+    "${XVIDGPU_FFMPEG_ROOT}/lib/swscale.lib"
+    "${XVIDGPU_FFMPEG_ROOT}/lib/swresample.lib")
+  if(WIN32)
+    target_link_libraries(xvidgpu PRIVATE bcrypt secur32 ole32 user32)
+  endif()
+  target_compile_definitions(xvidgpu PRIVATE XVIDGPU_LAVC)
+  message(STATUS "In-process decode: FFmpeg at ${XVIDGPU_FFMPEG_ROOT}")
+endif()
 if(MSVC)
   target_compile_options(xvidgpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/openmp>)
 else()
@@ -136,6 +158,24 @@ if(WIN32)
     target_compile_options(xvidgpuGUI PRIVATE /utf-8)
   endif()
 endif()
+
+# The C API, bitstream signature and Windows file properties share the project version.
+if(WIN32)
+  function(xvidgpu_version_resource target filename type)
+    set(resource "${CMAKE_CURRENT_BINARY_DIR}/${target}_version.rc")
+    configure_file(cmake/version.rc.in "${resource}" @ONLY)
+    target_sources(${target} PRIVATE "${resource}")
+  endfunction()
+  if(BUILD_SHARED_LIBS)
+    xvidgpu_version_resource(xvidgpu xvidgpu.dll VFT_DLL)
+  endif()
+  xvidgpu_version_resource(xvidgpuC xvidgpuC.exe VFT_APP)
+  xvidgpu_version_resource(xvidgpuGUI xvidgpuGUI.exe VFT_APP)
+endif()
+
+add_test(NAME test_version COMMAND xvidgpuC --version)
+set_tests_properties(test_version PROPERTIES
+  PASS_REGULAR_EXPRESSION "xvidgpuC ${PROJECT_VERSION_MAJOR}[.]${PROJECT_VERSION_MINOR}[.]${PROJECT_VERSION_PATCH}")
 
 add_executable(test_job tests/test_job.cpp)
 target_link_libraries(test_job PRIVATE xvidgpu)

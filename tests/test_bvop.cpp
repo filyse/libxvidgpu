@@ -65,10 +65,15 @@ struct Case {
   int nframes;
   bool smooth; /* small motion: B-VOPs instead of scene-cut I */
   bool force_b; /* harsh motion picks P adaptively; force B to test B next to cut I-VOPs */
+  unsigned width = 160;
+  unsigned height = 128;
+  unsigned flags = 0;
+  bool tones = false;
 };
 
-static int run_case(const Case &c) {
-  const unsigned w = 160, h = 128;
+static int run_case(const Case &c, std::vector<unsigned char> *save = nullptr,
+                    const std::vector<unsigned char> *reference = nullptr) {
+  const unsigned w = c.width, h = c.height;
   xvidgpu_params params = {};
   params.width = w;
   params.height = h;
@@ -79,7 +84,8 @@ static int run_case(const Case &c) {
   params.max_bframes = 2;
 
   set_env("XVIDGPU_BT", c.force_b ? "1000000" : "");
-  xvidgpu_encoder *enc = xvidgpu_encoder_create(&params);
+  xvidgpu_encoder *enc = c.flags ? xvidgpu_encoder_create_ex(&params, c.flags)
+                                 : xvidgpu_encoder_create(&params);
   set_env("XVIDGPU_BT", "");
   if (!enc) {
     std::fprintf(stderr, "FAIL[%s]: encoder_create\n", c.name);
@@ -101,7 +107,17 @@ static int run_case(const Case &c) {
 
   for (int i = 0; i < c.nframes; i++) {
     for (size_t p = 0; p < y.size(); p++) {
-      if (c.smooth)
+      if (c.tones) {
+        // Moving dark ramp, light ramp, texture and sharp stripes. Stress
+        // all four luma classes in both P and B pictures.
+        const unsigned x = (unsigned)(p % w) + i, row = (unsigned)(p / w);
+        switch (4 * row / h) {
+        case 0: y[p] = (unsigned char)(18 + (x % 144) / 3); break;
+        case 1: y[p] = (unsigned char)(120 + (x % 144) / 2); break;
+        case 2: y[p] = (unsigned char)(90 + (x * 3 + row * 2) % 40); break;
+        default: y[p] = (x & 4) ? 180 : 54; break;
+        }
+      } else if (c.smooth)
         y[p] = (unsigned char)(((p % w) * 3 + (p / w) + i * 2) & 255);
       else
         y[p] = (unsigned char)((i * 13 + p * 5) & 255);
@@ -145,6 +161,15 @@ static int run_case(const Case &c) {
 
   int ni = 0, np = 0, nb = 0;
   count_vop_types(stream.data(), (unsigned)stream.size(), &ni, &np, &nb);
+  if (save || reference) {
+    if (np == 0 || (reference && stream != *reference)) {
+      std::fprintf(stderr, "FAIL[%s]: P selection mismatch or no P frames (%d)\n", c.name, np);
+      return 1;
+    }
+    if (reference)
+      return 0;
+    *save = stream;
+  }
   if (!c.smooth && !c.force_b) {
     if (nb != 0) {
       std::fprintf(stderr, "FAIL[%s]: harsh motion should code P, got I=%d P=%d B=%d\n",
@@ -197,10 +222,33 @@ int main() {
     {"harsh25", 25, 1, 8, 8, false, true},
     {"harsh_adapt", 25, 1, 8, 8, false, false},
     {"ntsc", 2997, 100, 25, 90, true, false},
+    // 45 MBs per row: B predictor state must cross a full warp and a partial tile.
+    {"wide", 25, 1, 16, 32, true, true, 720},
   };
   for (const Case &c : cases) {
     if (run_case(c) != 0)
       return 1;
+  }
+  // Exercise both edges of the wavefront, its last active lane and the
+  // taller fallback. An identical elementary stream also checks subsequent
+  // B pictures and the reconstructed reference for the next P frame.
+  const Case prediction[] = {
+    {"p_sd", 25, 1, 16, 12, true, true, 720, 400},
+    {"p_motion", 25, 1, 16, 12, true, true, 720, 400, XVIDGPU_MOTION_QUALITY},
+    {"p_tones", 25, 1, 16, 16, true, true, 320, 160, XVIDGPU_MOTION_QUALITY, true},
+    {"p_limit", 25, 1, 16, 12, true, true, 672, 512},
+    {"p_tall", 25, 1, 16, 12, true, true, 320, 528},
+  };
+  for (const Case &c : prediction) {
+    std::vector<unsigned char> stream;
+    set_env("XVIDGPU_CPU_P_SELECT", "");
+    if (run_case(c, &stream))
+      return 1;
+    set_env("XVIDGPU_CPU_P_SELECT", "1");
+    const int rc = run_case(c, nullptr, &stream);
+    set_env("XVIDGPU_CPU_P_SELECT", "");
+    if (rc)
+      return rc;
   }
   return 0;
 }

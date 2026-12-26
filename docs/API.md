@@ -13,7 +13,7 @@ p.fps_num = 25;
 p.fps_den = 1;
 
 xvidgpu_encoder *enc = xvidgpu_encoder_create(&p);
-if (!enc) { /* width/height == 0 или OOM */ }
+if (!enc) return -1;
 
 xvidgpu_frame fr = { y, u, v, stride_y, stride_u, stride_v };
 xvidgpu_output out = {0};
@@ -21,11 +21,20 @@ if (xvidgpu_encode(enc, &fr, &out) == 0 && out.size)
     fwrite(out.data, 1, out.size, fp);  /* скопировать до следующего encode */
 
 xvidgpu_output tail = {0};
-xvidgpu_flush(enc, &tail);
+while (xvidgpu_flush(enc, &tail) == 0 && tail.size)
+    fwrite(tail.data, 1, tail.size, fp);
 xvidgpu_encoder_destroy(enc);
 ```
 
-Версия: `xvidgpu_version()` → `"0.36.2"`. Бэкенд: `xvidgpu_backend_name()` → `"cuda"` или `"cpu"`.
+`xvidgpu_version()` возвращает `"0.41.0"`, `xvidgpu_backend_name()` сообщает `"cuda"` или `"cpu"`.
+
+## Качество в движении
+
+`xvidgpu_encoder_create_ex(&params, XVIDGPU_MOTION_QUALITY)` и `xvidgpu_encode_file_ex(&job, XVIDGPU_MOTION_QUALITY)` включают настройку для одного кодера или задания. Значение флагов 0 сохраняет поведение `xvidgpu_encoder_create` и `xvidgpu_encode_file`. Незнакомые биты отклоняются до открытия выходного файла. Размеры структур C API не изменились.
+
+В GUI флажок «Чище движение» установлен при запуске. В CLI добавьте `--motion-quality`. Целевой битрейт, частота кадров, GOP и формат выхода задаются прежними параметрами.
+
+Флаг влияет на распределение битов между кадрами и на квантование inter P/B в CUDA. При уменьшении кадра во встроенном CUDA-ресайзере флаг включает Lanczos3 по яркости и адаптивное усиление деталей 5×5. `XVIDGPU_NO_SHARP=1` отключает усиление деталей и сохраняет Lanczos3. Для этого пути оставьте `job.params.fps_num = 0`. Явная частота кадров запускает внешний пайп с собственным фильтром. При подаче готовых I420 через `xvidgpu_encode` ресайза нет.
 
 ## Файл + прогресс (как NVEncC)
 
@@ -46,7 +55,7 @@ job.should_stop = my_stop;      /* необязательно: int my_stop(void 
 xvidgpu_encode_file(&job);      /* 0, XVIDGPU_STOPPED (-13) или другая ошибка < 0 */
 ```
 
-`should_stop` опрашивается раз на кадр из потока кодирования. Ненулевой ответ — job останавливается, недописанный файл удаляется, возврат `XVIDGPU_STOPPED`. Если параллельный MP3 не стартовал, стоп проверяется ещё раз перед склейкой звука после видео.
+`should_stop` опрашивается из потока кодирования перед началом работы, между кадрами и во время ожидания входных кадров и параллельного MP3. При ненулевом ответе кодер завершает задание, удаляет недописанный файл и возвращает `XVIDGPU_STOPPED`. Если параллельный MP3 не стартовал, стоп проверяется ещё раз перед склейкой звука после видео.
 
 Строка лога (парсит MPW так же, как NVEncC):
 
@@ -57,13 +66,15 @@ xvidgpu_encode_file(&job);      /* 0, XVIDGPU_STOPPED (-13) или другая 
 CLI:
 
 ```
+xvidgpuC --version
+xvidgpuC -i clip.mkv -o clip.avi --output-res 720x400 --cbr 1500 --motion-quality
 xvidgpuC -i clip.y4m -o clip.avi --cbr 1500
 xvidgpuC -i clip.yuv -o clip.avi --output-res 720x400 --fps 25 --cbr 1500 -f 25
 ```
 
 H.264/HEVC/AV1 по-прежнему NVEncC. `xvidgpuC --codec h264` завершится с ошибкой.
 
-`encode_file` для `.avi` пишет RIFF/XVID. После видео, если вход — контейнер со звуком, ffmpeg муксит MP3 192 kbps 48 kHz в тот же AVI: видео копируется как есть (`-c:v copy`), контейнер подписан `ISFT = xvidgpu <version>` (не Lavf). `XVIDGPU_NO_AUDIO=1` — только видео.
+Для AVI с аудио по умолчанию параллельно с видео кодируется MP3 192 кбит/с 48 кГц. При невозможности запустить параллельное кодирование предусмотрена резервная склейка через FFmpeg после видео. `XVIDGPU_NO_AUDIO=1` оставляет только видео.
 
 Кадровый `encode` контейнер не пишет: VOL + VOP в `out->data`.
 
@@ -99,7 +110,7 @@ H.264/HEVC/AV1 по-прежнему NVEncC. `xvidgpuC --codec h264` завер�
 
 ## Потоки и реентерабельность
 
-Один Encoder — один поток. Два Encoder на разных потоках допустимы (у CUDA — разные контексты не настраиваются: оба бьют в device 0).
+Вызовы одного кодера выполняйте последовательно в одном потоке. Для файлового пути с CUDA запускайте по одному заданию на процесс. Масштабирование использует общие слоты, потоки и временные плоскости устройства 0.
 
 ## Переменные окружения
 
@@ -107,9 +118,18 @@ H.264/HEVC/AV1 по-прежнему NVEncC. `xvidgpuC --codec h264` завер�
 
 | Переменная | Эффект |
 |------------|--------|
-| `XVIDGPU_THREADS` | Число CPU-потоков после ME |
+| `XVIDGPU_THREADS` | Число потоков OpenMP. Автоматически до 8 для штатного CUDA-пути при площади кадра ≤ 720×576, иначе до 16 |
+| `XVIDGPU_PROF` | Время этапов кодирования, замеры CUDA и число кадров с прямой передачей после ресайза, повторной загрузкой для ME и выбором режима P на GPU |
+| `XVIDGPU_NO_PIN` | Отключить регистрацию входных кадров и передачу закреплённых буферов через очередь CPU |
+| `XVIDGPU_NO_RESIDENT` | Отключить хранение результатов ресайза в видеопамяти до поиска движения |
+| `XVIDGPU_CPU_P_SELECT` | Выбирать режим P-макроблоков на CPU с сохранением GPU ME и RD inter |
+| `XVIDGPU_DECTHREADS` | Число потоков программного декодера для отладочных сравнений, от 1 до 16 |
+| `XVIDGPU_CPU_BVOP` | Использовать CPU-путь для выбора режима и квантования B-VOP |
 | `XVIDGPU_CPU_ME` | Запретить CUDA ME |
-| `XVIDGPU_CPU_DECODE` | ffmpeg без NVDEC |
+| `XVIDGPU_CPU_DECODE` | Отключить NVDEC и встроенное масштабирование на CUDA |
+| `XVIDGPU_NO_HYBRID` | Оставить один декодер |
+| `XVIDGPU_NO_SHARP` | Отключить усиление деталей с сохранением Lanczos3 в режиме качества |
+| `XVIDGPU_FFMPEG_PIPE` | Запустить внешний FFmpeg для чтения контейнера |
 | `XVIDGPU_NO_AUDIO` | Не муксить MP3 |
 | `XVIDGPU_STATS` | Строка q/skip/intra/inter на кадр в stderr |
 | `XVIDGPU_DEBUG_MB` | Дамп макроблоков |

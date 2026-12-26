@@ -25,6 +25,22 @@ private:
   size_t bytes_;
 };
 
+/* A coded 8x8 block is one aligned 128-byte write. Keep the normal pinned
+ * allocation and explicit copy path if the host mapping is unavailable. */
+template <typename T>
+static bool alloc_mapped(T **host, T **mapped, size_t bytes) {
+  *mapped = nullptr;
+  if (cudaHostAlloc(host, bytes, cudaHostAllocMapped) == cudaSuccess) {
+    if (cudaHostGetDevicePointer((void **)mapped, *host, 0) != cudaSuccess) {
+      (void)cudaGetLastError();
+      *mapped = nullptr;
+    }
+    return true;
+  }
+  (void)cudaGetLastError();
+  return cudaHostAlloc(host, bytes, cudaHostAllocDefault) == cudaSuccess;
+}
+
 class CudaBackend : public GpuBackend {
 public:
   ~CudaBackend() override {
@@ -32,14 +48,24 @@ public:
       cudaHostUnregister(pins_[i].p);
     npin_ = 0;
     if (prof_) {
+      std::fprintf(stderr, "prof input ME         resident P=%u B=%u uploaded P=%u B=%u\n",
+                   resident_p_, resident_b_, uploaded_p_, uploaded_b_);
+      std::fprintf(stderr, "prof gpu P select     %d frames\n", selected_frames_);
+      std::fprintf(stderr, "prof coded-only D2H   P=%d B=%d\n", mapped_p_ != nullptr,
+                   mapped_b_ != nullptr);
       std::fprintf(stderr, "prof gpu me kernels   %8.3f s in %d calls\n", prof_ms_ / 1000.0,
                    prof_calls_);
       std::fprintf(stderr, "prof gpu rd kernel    %8.3f s in %d calls\n", rd_ms_ / 1000.0,
                    rd_calls_);
       std::fprintf(stderr, "prof gpu chroma       %8.3f s in %d calls\n", ch_ms_ / 1000.0,
                    ch_calls_);
+      std::fprintf(stderr, "prof gpu B MC+dct+quant %6.3f s in %d calls\n", bquant_ms_ / 1000.0,
+                   bquant_calls_);
       cudaEventDestroy(ev0_);
       cudaEventDestroy(ev1_);
+      cudaEventDestroy(ch_end_);
+      cudaEventDestroy(rd_start_);
+      cudaEventDestroy(rd_end_);
     }
     free_me();
     for (BSlot &s : bslot_) {
@@ -76,6 +102,8 @@ public:
       cudaEventDestroy(me_done_);
     if (rd_done_)
       cudaEventDestroy(rd_done_);
+    if (bq_ev_)
+      cudaEventDestroy(bq_ev_);
     if (stream_)
       cudaStreamDestroy(stream_);
   }
@@ -90,10 +118,13 @@ public:
     if (prof_) {
       cudaEventCreate(&ev0_);
       cudaEventCreate(&ev1_);
+      cudaEventCreate(&ch_end_);
+      cudaEventCreate(&rd_start_);
+      cudaEventCreate(&rd_end_);
     }
-    if (cudaStreamCreate(&stream_) != cudaSuccess)
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess)
       return false;
-    cudaStreamCreate(&stream_pre_);
+    cudaStreamCreateWithFlags(&stream_pre_, cudaStreamNonBlocking);
     cudaEventCreateWithFlags(&recon_ev_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&gather_ev_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&up_cur_ev_, cudaEventDisableTiming);
@@ -101,6 +132,7 @@ public:
     cudaEventCreateWithFlags(&up_ch_ev_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&me_done_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&rd_done_, cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&bq_ev_, cudaEventDisableTiming);
     return true;
   }
 
@@ -108,8 +140,10 @@ public:
     if (bytes == 0)
       return nullptr;
     std::unique_ptr<CudaBuffer> b(new CudaBuffer(bytes));
-    if (b->ptr() == nullptr)
+    if (b->ptr() == nullptr) {
+      (void)cudaGetLastError();
       return nullptr;
+    }
     return std::move(b);
   }
 
@@ -159,7 +193,7 @@ public:
   bool start_estimate_motion(const unsigned char *cur, const unsigned char *ref,
                              int w, int h, int stride, int range, int skip_sad,
                              const unsigned char *cur_u, const unsigned char *cur_v,
-                             int chroma_lambda) override {
+                             int chroma_lambda, unsigned char *device = nullptr) override {
     if (ref && !upload_reference(ref, nullptr, nullptr, w, h, stride))
       return false;
     if (!ref_ready_ || !h_cur_base_ || !d_cur_base_)
@@ -171,22 +205,30 @@ public:
     cur_chroma_ = cur_u && cur_v;
     if (cur_chroma_)
       bytes = plane + 2 * ch;
-    const unsigned char *src = cur;
-    if (!(packed || !cur_chroma_) || !range_pinned(cur, bytes)) {
-      if (up_cur_ev_ && cudaEventSynchronize(up_cur_ev_) != cudaSuccess)
-        return false;
-      std::memcpy(h_cur_, cur, plane);
-      if (cur_chroma_) {
-        std::memcpy(h_cur_u_, cur_u, ch);
-        std::memcpy(h_cur_v_, cur_v, ch);
+    d_cur_ = device ? device : d_cur_base_;
+    d_cur_u_ = d_cur_ + plane;
+    d_cur_v_ = d_cur_u_ + ch;
+    if (device) {
+      ++resident_p_;
+    } else {
+      ++uploaded_p_;
+      const unsigned char *src = cur;
+      if (!(packed || !cur_chroma_) || !range_pinned(cur, bytes)) {
+        if (up_cur_ev_ && cudaEventSynchronize(up_cur_ev_) != cudaSuccess)
+          return false;
+        std::memcpy(h_cur_, cur, plane);
+        if (cur_chroma_) {
+          std::memcpy(h_cur_u_, cur_u, ch);
+          std::memcpy(h_cur_v_, cur_v, ch);
+        }
+        src = h_cur_base_;
       }
-      src = h_cur_base_;
+      if (cudaMemcpyAsync(d_cur_base_, src, bytes, cudaMemcpyHostToDevice, stream_) !=
+          cudaSuccess)
+        return false;
+      if (up_cur_ev_)
+        cudaEventRecord(up_cur_ev_, stream_);
     }
-    if (cudaMemcpyAsync(d_cur_base_, src, bytes, cudaMemcpyHostToDevice, stream_) !=
-        cudaSuccess)
-      return false;
-    if (up_cur_ev_)
-      cudaEventRecord(up_cur_ev_, stream_);
     if (prof_) cudaEventRecord(ev0_, stream_);
     const bool do_chroma = chroma_lambda >= 0 && cur_chroma_ && chroma_ready_ && d_mv_src_ && d_sad_out_;
     int *me_mv = do_chroma ? d_mv_src_ : d_mv_;
@@ -204,6 +246,7 @@ public:
       cuda::launch_chroma_refine(d_cur_, d_ref_, d_cur_u_, d_ref_u_, d_cur_v_, d_ref_v_, w, h,
                                  stride, d_mv_src_, d_sad_out_, d_mv_, d_sad_, chroma_lambda,
                                  stream_);
+      if (prof_) cudaEventRecord(ch_end_, stream_);
       chroma_queued_ = true;
     }
     return queue_results((w >> 4) * (h >> 4), 1);
@@ -215,7 +258,7 @@ public:
     const bool ok = take_results(mv_xy, sad_out, nullptr, nullptr);
     if (ok && prof_ && chroma_queued_) {
       float ms = 0.f;
-      cudaEventElapsedTime(&ms, ev0_, ev1_);
+      cudaEventElapsedTime(&ms, ev1_, ch_end_);
       ch_ms_ += ms;
       ch_calls_++;
     }
@@ -256,21 +299,26 @@ public:
   bool launch_recon(const unsigned char *kind, const int *mv, const int *cbp,
                     const short *intra_coef, const int *intra_mb, int n_intra, int nmb, int w, int h,
                     int q) override {
-    if (!kind || !mv || !cbp || nmb <= 0 || n_intra < 0 || q < 1 || !ref_ready_ || !chroma_ready_ ||
+    const bool reuse = !kind && !mv && !cbp && select_on_device_;
+    if ((!reuse && (!kind || !mv || !cbp)) || nmb <= 0 || n_intra < 0 || q < 1 ||
+        !ref_ready_ || !chroma_ready_ ||
         !d_next_y_ || !d_lev_out_ || !d_rpack_ || !h_rpack_ || nmb > (int)mb_count_ ||
         nmb > (int)rd_nmb_ || (n_intra > 0 && (!intra_coef || !intra_mb)))
       return false;
     const size_t kind_bytes = ((size_t)nmb + 3u) & ~3u;
     unsigned char *hp = h_rpack_;
-    std::memcpy(hp, kind, (size_t)nmb);
-    if (kind_bytes > (size_t)nmb)
-      std::memset(hp + nmb, 0, kind_bytes - (size_t)nmb);
     int *hmv = reinterpret_cast<int *>(hp + kind_bytes);
-    std::memcpy(hmv, mv, (size_t)nmb * 2 * sizeof(int));
     int *hcbp = hmv + (size_t)nmb * 2;
-    std::memcpy(hcbp, cbp, (size_t)nmb * sizeof(int));
-    size_t bytes = kind_bytes + (size_t)nmb * 3 * sizeof(int);
     int *hidx = hcbp + nmb;
+    if (!reuse) {
+      std::memcpy(hp, kind, (size_t)nmb);
+      if (kind_bytes > (size_t)nmb)
+        std::memset(hp + nmb, 0, kind_bytes - (size_t)nmb);
+      std::memcpy(hmv, mv, (size_t)nmb * 2 * sizeof(int));
+      std::memcpy(hcbp, cbp, (size_t)nmb * sizeof(int));
+    }
+    size_t bytes = kind_bytes + (size_t)nmb * 3 * sizeof(int);
+    const size_t offset = reuse ? bytes : 0;
     short *hcoef = reinterpret_cast<short *>(hidx + nmb);
     if (n_intra > 0) {
       for (int i = 0; i < nmb; i++)
@@ -280,7 +328,8 @@ public:
       std::memcpy(hcoef, intra_coef, (size_t)n_intra * 384 * sizeof(short));
       bytes = (size_t)(reinterpret_cast<unsigned char *>(hcoef + (size_t)n_intra * 384) - hp);
     }
-    if (cudaMemcpyAsync(d_rpack_, hp, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+    if (bytes > offset && cudaMemcpyAsync(d_rpack_ + offset, hp + offset, bytes - offset,
+                                          cudaMemcpyHostToDevice, stream_) != cudaSuccess)
       return false;
     unsigned char *dk = d_rpack_;
     int *dmv = reinterpret_cast<int *>(d_rpack_ + kind_bytes);
@@ -304,6 +353,7 @@ public:
     std::swap(d_ref_u_, d_next_u_);
     std::swap(d_ref_v_, d_next_v_);
     recon_adopted_ = true;
+    (void)cudaStreamQuery(stream_);
     return true;
   }
 
@@ -357,7 +407,8 @@ public:
       d_pre_y_ = d_pre_u_ = d_pre_v_ = h_pre_y_ = h_pre_u_ = h_pre_v_ = nullptr;
       d_pre_mv_ = d_pre_sad_ = d_pre_mv_src_ = h_pre_out_ = nullptr;
     }
-    if (!stream_pre_ && cudaStreamCreate(&stream_pre_) != cudaSuccess)
+    if (!stream_pre_ &&
+        cudaStreamCreateWithFlags(&stream_pre_, cudaStreamNonBlocking) != cudaSuccess)
       return false;
     if (cudaMalloc(&d_pre_y_, plane) != cudaSuccess || cudaMalloc(&d_pre_u_, ch) != cudaSuccess ||
         cudaMalloc(&d_pre_v_, ch) != cudaSuccess ||
@@ -457,6 +508,10 @@ public:
       unsigned char table[2 * 64 * 64];
       mpeg4_copy_inter_rl_len(table);
       cuda::upload_inter_rl_len(table);
+      unsigned char headers[64];
+      for (int i = 0; i < 64; ++i)
+        headers[i] = (unsigned char)p_inter_header_bits(i);
+      p_select_ready_ = !std::getenv("XVIDGPU_CPU_P_SELECT") && cuda::upload_p_headers(headers);
       len_ready_ = true;
     }
     const bool use_dev_mv = (!dx || !dy) && nper == 3 && d_mv_ && d_sad_;
@@ -472,23 +527,68 @@ public:
         return false;
     }
     if (prof_)
-      cudaEventRecord(ev0_, stream_);
+      cudaEventRecord(rd_start_, stream_);
     cuda::launch_rd_inter(d_cur_, d_ref_, d_cur_u_, d_ref_u_, d_cur_v_, d_ref_v_, me_w_, me_h_,
                           me_stride_, use_dev_mv ? nullptr : d_rd_dx_,
                           use_dev_mv ? nullptr : d_rd_dy_, use_dev_mv ? d_mv_ : nullptr,
                           use_dev_mv ? d_sad_ : nullptr, nmb, nper, q, d_rd_dct_, d_levels_,
-                          d_rd_dist_, d_rd_bits_, d_rd_cbp_, stream_);
+                          d_rd_dist_, d_rd_bits_, d_rd_cbp_, stream_, motion_quality);
     if (prof_)
-      cudaEventRecord(ev1_, stream_);
-    if (cudaMemcpyAsync(h_rd_pack_, d_rd_pack_, n * 12, cudaMemcpyDeviceToHost, stream_) !=
-        cudaSuccess)
+      cudaEventRecord(rd_end_, stream_);
+    select_on_device_ = use_dev_mv && p_select_ready_ && rd_done_ && d_rpack_ && me_h_ / 16 <= 32 &&
+                        nmb <= cuda::kMaxSelectMB && (me_w_ / 16) * (me_h_ / 16) == nmb;
+    if (!select_on_device_ &&
+        cudaMemcpyAsync(h_rd_pack_, d_rd_pack_, n * 12, cudaMemcpyDeviceToHost, stream_) !=
+            cudaSuccess)
       return false;
     rd_nper_ = nper;
-    return !rd_done_ || cudaEventRecord(rd_done_, stream_) == cudaSuccess;
+    if (rd_done_ && cudaEventRecord(rd_done_, stream_) != cudaSuccess)
+      return false;
+    (void)cudaStreamQuery(stream_);
+    return true;
+  }
+
+  float *p_intra_costs() override {
+    // Device-MV RD never uses the explicit dx arrays. Reuse that pinned input.
+    return select_on_device_ ? reinterpret_cast<float *>(h_rd_dx_) : nullptr;
+  }
+
+  const PChoice *select_p(int nmb, float lambda) override {
+    if (!select_on_device_ || nmb != (me_w_ / 16) * (me_h_ / 16))
+      return nullptr;
+    // DCT gather scratch is idle on the quantized-level path.
+    const auto *intra = reinterpret_cast<const float *>(mapped_intra_ ? mapped_intra_ : d_rd_dx_);
+    auto *out = reinterpret_cast<PChoice *>(mapped_choice_ ? mapped_choice_ : d_gather_);
+    if ((!mapped_intra_ &&
+         cudaMemcpyAsync(d_rd_dx_, h_rd_dx_, nmb * sizeof(float), cudaMemcpyHostToDevice,
+                         stream_) != cudaSuccess) ||
+        !cuda::launch_p_select(me_w_ / 16, me_h_ / 16, d_mv_, d_rd_dist_, d_rd_bits_, d_rd_cbp_,
+                               intra, lambda, d_which_, out, d_rpack_, stream_) ||
+        (!mapped_choice_ &&
+         cudaMemcpyAsync(h_rd_dct_, d_gather_, nmb * sizeof(PChoice), cudaMemcpyDeviceToHost,
+                         stream_) != cudaSuccess) ||
+        cudaEventRecord(rd_done_, stream_) != cudaSuccess ||
+        !start_gather_levels(nullptr, nmb, 3, true) ||
+        cudaEventSynchronize(rd_done_) != cudaSuccess)
+      return nullptr;
+    if (prof_) {
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, rd_start_, rd_end_);
+      rd_ms_ += ms;
+      rd_calls_++;
+      selected_frames_++;
+    }
+    return reinterpret_cast<const PChoice *>(h_rd_dct_);
   }
 
   bool finish_rd_inter(int nmb, int nper, float *dist, int *bits, int *cbp) override {
     if (!dist || !bits || !cbp || nmb <= 0 || nper <= 0 || nmb > (int)rd_nmb_)
+      return false;
+    // Host selection after an unavailable or failed device pass needs all three scores.
+    if (select_on_device_ &&
+        (cudaMemcpyAsync(h_rd_pack_, d_rd_pack_, (size_t)nmb * nper * 12,
+                         cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+         cudaEventRecord(rd_done_, stream_) != cudaSuccess))
       return false;
     if (rd_done_) {
       if (cudaEventSynchronize(rd_done_) != cudaSuccess)
@@ -502,7 +602,7 @@ public:
     std::memcpy(cbp, h_rd_cbp_, n * sizeof(int));
     if (prof_) {
       float ms = 0.f;
-      cudaEventElapsedTime(&ms, ev0_, ev1_);
+      cudaEventElapsedTime(&ms, rd_start_, rd_end_);
       rd_ms_ += ms;
       rd_calls_++;
     }
@@ -552,19 +652,29 @@ public:
     return true;
   }
 
-  bool start_gather_levels(const int *which, int nmb, int nper) override {
-    if (!which || nmb <= 0 || nper <= 0 || !d_levels_ || !h_which_ || nmb > (int)rd_nmb_)
+  bool start_gather_levels(const int *which, int nmb, int nper, bool coded_only = false) override {
+    if (nmb <= 0 || nper <= 0 || !d_levels_ || !h_which_ || nmb > (int)rd_nmb_)
       return false;
-    std::memcpy(h_which_, which, (size_t)nmb * sizeof(int));
-    if (cudaMemcpyAsync(d_which_, h_which_, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
-                        stream_) != cudaSuccess)
+    if (which) {
+      std::memcpy(h_which_, which, (size_t)nmb * sizeof(int));
+      if (cudaMemcpyAsync(d_which_, h_which_, (size_t)nmb * sizeof(int), cudaMemcpyHostToDevice,
+                          stream_) != cudaSuccess)
+        return false;
+    } else if (!select_on_device_) {
       return false;
-    cuda::launch_rd_gather_levels(d_levels_, d_which_, nmb, nper, d_lev_out_, stream_);
+    }
+    short *mapped = coded_only ? mapped_p_ : nullptr;
+    if (!cuda::launch_rd_gather_levels(d_levels_, d_which_, nmb, nper, d_lev_out_, d_rd_cbp_,
+                                       mapped, stream_))
+      return false;
     const size_t nlev = (size_t)nmb * 384;
-    if (cudaMemcpyAsync(h_lev_out_, d_lev_out_, nlev * sizeof(short), cudaMemcpyDeviceToHost,
-                        stream_) != cudaSuccess)
+    if (!mapped && cudaMemcpyAsync(h_lev_out_, d_lev_out_, nlev * sizeof(short),
+                                   cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
       return false;
-    return !gather_ev_ || cudaEventRecord(gather_ev_, stream_) == cudaSuccess;
+    if (gather_ev_ && cudaEventRecord(gather_ev_, stream_) != cudaSuccess)
+      return false;
+    (void)cudaStreamQuery(stream_);
+    return true;
   }
 
   const short *finish_gather_levels() override {
@@ -590,27 +700,44 @@ public:
   }
 
   bool start_b_me(int slot, int dir, const unsigned char *cur, int w, int h, int stride,
-                  int range, int skip_sad) override {
+                  int range, int skip_sad, const unsigned char *cur_u = nullptr,
+                  const unsigned char *cur_v = nullptr, unsigned char *device = nullptr) override {
     if (slot < 0 || slot >= kBSlots || (dir != 0 && dir != 1) || !ref_ready_)
       return false;
     BSlot &s = bslot_[slot];
     const int mb = (w >> 4) * (h >> 4);
     if (dir == 0) {
       const size_t plane = (size_t)w * h;
+      const size_t ch = plane / 4;
       if (!cur || stride != w || (w & 15) || (h & 15) || plane > plane_bytes_ ||
           (size_t)mb > mb_count_ || !ensure_slot(s))
         return false;
       /* A slot that was started but never finished may still be reading its staging buffer. */
       if (s.started && s.done && cudaEventSynchronize(s.done) != cudaSuccess)
         return false;
-      const unsigned char *src = cur;
-      if (!range_pinned(cur, plane)) {
-        std::memcpy(s.h_cur, cur, plane);
-        src = s.h_cur;
+      const bool want_uv = cur_u && cur_v && s.d_u && s.d_v && ch <= chroma_bytes_;
+      const size_t total = want_uv ? (plane + 2 * ch) : plane;
+      const bool contig = want_uv && cur_u == cur + plane && cur_v == cur_u + ch;
+      s.d_cur = device ? device : s.owned;
+      s.d_u = s.d_cur + plane;
+      s.d_v = s.d_u + ch;
+      if (device) {
+        ++resident_b_;
+      } else {
+        ++uploaded_b_;
+        const unsigned char *src = cur;
+        if (!(contig || !want_uv) || !range_pinned(cur, total)) {
+          std::memcpy(s.h_cur, cur, plane);
+          if (want_uv) {
+            std::memcpy(s.h_u, cur_u, ch);
+            std::memcpy(s.h_v, cur_v, ch);
+          }
+          src = s.h_cur;
+        }
+        if (cudaMemcpyAsync(s.d_cur, src, total, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+          return false;
       }
-      if (cudaMemcpyAsync(s.d_cur, src, plane, cudaMemcpyHostToDevice, stream_) !=
-          cudaSuccess)
-        return false;
+      s.has_uv = want_uv;
       s.started = 0;
     } else if (!(s.started & 1)) {
       return false;
@@ -619,14 +746,11 @@ public:
     cuda::launch_me_16x16(s.d_cur, d_ref_, w, h, stride, s.d_mv + dir * mb * 2, s.d_sad + dir * mb,
                           range, skip_sad > 0 ? skip_sad : 0, stream_);
     if (prof_) cudaEventRecord(s.ev[dir * 2 + 1], stream_);
-    if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(s.h_out + dir * mb * 2, s.d_mv + dir * mb * 2, mb * 2 * sizeof(int),
-                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-        cudaMemcpyAsync(s.h_out + mb * 4 + dir * mb, s.d_sad + dir * mb, mb * sizeof(int),
-                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+    if (cudaGetLastError() != cudaSuccess)
       return false;
     if (dir == 1 && cudaEventRecord(s.done, stream_) != cudaSuccess)
       return false;
+    (void)cudaStreamQuery(stream_);
     s.mb = mb;
     s.started |= 1 << dir;
     return true;
@@ -637,7 +761,12 @@ public:
       return false;
     BSlot &s = bslot_[slot];
     const bool both = s.started == 3;
-    if (!both || cudaEventSynchronize(s.done) != cudaSuccess) {
+    if (!both || s.mb <= 0 ||
+        cudaMemcpyAsync(s.h_out, s.d_mv, (size_t)s.mb * 4 * sizeof(int), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
+        cudaMemcpyAsync(s.h_out + (size_t)s.mb * 4, s.d_sad, (size_t)s.mb * 2 * sizeof(int),
+                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess) {
       if (s.started)
         cudaStreamSynchronize(stream_);
       s.started = 0;
@@ -707,6 +836,207 @@ public:
     return true;
   }
 
+  bool ensure_bq(size_t pic, size_t nmb) {
+    if (pic <= bq_pic_ && nmb <= bq_nmb_ && d_bq_cmd_ && d_bq_lev_ && d_bq_cbp_ && d_bq_cand_ &&
+        d_bq_tmp_)
+      return true;
+    cudaFree(d_bq_pic_);
+    cudaFree(d_bq_cmd_);
+    cudaFree(d_bq_lev_);
+    cudaFree(d_bq_cbp_);
+    cudaFree(d_bq_cand_);
+    cudaFree(d_bq_tmp_);
+    cudaFreeHost(h_bq_pic_);
+    cudaFreeHost(h_bq_cmd_);
+    cudaFreeHost(h_bq_lev_);
+    cudaFreeHost(h_bq_cbp_);
+    cudaFreeHost(h_bq_result_);
+    d_bq_pic_ = h_bq_pic_ = nullptr;
+    d_bq_cmd_ = h_bq_cmd_ = nullptr;
+    d_bq_cbp_ = h_bq_cbp_ = nullptr;
+    d_bq_cand_ = h_bq_result_ = nullptr;
+    d_bq_tmp_ = nullptr;
+    d_bq_lev_ = h_bq_lev_ = nullptr;
+    bq_pic_ = bq_nmb_ = 0;
+    const size_t cmd_ints = nmb * 6;
+    const size_t lev_shorts = nmb * 384;
+    const size_t cand_ints = nmb * 16;
+    static_assert(sizeof(BChoice) == 8 * sizeof(int), "B command layout");
+    const size_t tmp_ints = nmb * 9;  // scratch, then BChoice[nmb] + cbp[nmb]
+    if (cudaMalloc(&d_bq_pic_, pic) != cudaSuccess ||
+        cudaMalloc(&d_bq_cmd_, cmd_ints * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_bq_lev_, lev_shorts * sizeof(short)) != cudaSuccess ||
+        cudaMalloc(&d_bq_cbp_, nmb * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_bq_cand_, cand_ints * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_bq_tmp_, tmp_ints * sizeof(int)) != cudaSuccess ||
+        cudaHostAlloc(&h_bq_pic_, pic, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_bq_cmd_, cmd_ints * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        !alloc_mapped(&h_bq_lev_, &mapped_b_, lev_shorts * sizeof(short)) ||
+        cudaHostAlloc(&h_bq_cbp_, nmb * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_bq_result_, tmp_ints * sizeof(int), cudaHostAllocDefault) != cudaSuccess)
+      return false;
+    bq_pic_ = pic;
+    bq_nmb_ = nmb;
+    return true;
+  }
+
+  bool b_encode_slot(int slot, const int *coloc_mv, const unsigned char *coloc_skip,
+                     int nmb, int w, int h, int trb, int trd, int skip_sad, int lambda,
+                     int q, const BChoice **choices, const short **levels, const int **cbp) override {
+    if (slot < 0 || slot >= kBSlots || !coloc_mv || !coloc_skip || nmb <= 0 || lambda < 0 || q < 1)
+      return false;
+    if (!d_ref_ || !d_next_y_ || !d_ref_u_ || !d_next_u_ || !d_ref_v_ || !d_next_v_ ||
+        !chroma_ready_)
+      return false;
+    if (w <= 0 || h <= 0 || (w & 15) || (h & 15) || (w >> 4) * (h >> 4) != nmb)
+      return false;
+    BSlot &s = bslot_[slot];
+    if (s.started != 3 || !s.has_uv || s.mb != nmb || !s.d_cur || !s.d_u || !s.d_v)
+      return false;
+    const size_t ysz = (size_t)w * (size_t)h;
+    const size_t pic = ysz + ysz / 2;
+    if (!ensure_bq(pic, (size_t)nmb))
+      return false;
+
+    const size_t mv_bytes = (size_t)nmb * 2 * sizeof(int);
+    const size_t skip_bytes = ((size_t)nmb + 3u) & ~3u;
+    std::memcpy(h_bq_cmd_, coloc_mv, mv_bytes);
+    unsigned char *hsk = reinterpret_cast<unsigned char *>(h_bq_cmd_ + (size_t)nmb * 2);
+    std::memcpy(hsk, coloc_skip, (size_t)nmb);
+    if (skip_bytes > (size_t)nmb)
+      std::memset(hsk + nmb, 0, skip_bytes - (size_t)nmb);
+
+    if (cudaMemcpyAsync(d_bq_cmd_, h_bq_cmd_, mv_bytes + skip_bytes, cudaMemcpyHostToDevice,
+                        stream_) != cudaSuccess)
+      return false;
+
+    const int *d_col_mv = d_bq_cmd_;
+    const unsigned char *d_col_skip =
+        reinterpret_cast<const unsigned char *>(d_bq_cmd_ + (size_t)nmb * 2);
+    int *mv_tmp = d_bq_tmp_;
+    int *sad_tmp = d_bq_tmp_ + (size_t)nmb * 4;
+    int *dir0_tmp = d_bq_tmp_ + (size_t)nmb * 6;
+    unsigned char *ink_tmp = reinterpret_cast<unsigned char *>(d_bq_tmp_ + (size_t)nmb * 7);
+    unsigned char *cskip_tmp = ink_tmp + nmb;
+
+    cuda::launch_b_eval_cands(s.d_cur, s.d_u, s.d_v, d_next_y_, d_next_u_, d_next_v_, d_ref_,
+                              d_ref_u_, d_ref_v_, s.d_mv, s.d_sad, s.d_mv + nmb * 2, s.d_sad + nmb,
+                              mv_tmp, sad_tmp, d_col_mv, d_col_skip, dir0_tmp, ink_tmp, cskip_tmp,
+                              d_bq_cand_, nmb, w, h, trb, trd, skip_sad, lambda, stream_);
+    /* Once the candidates are ready, their scratch is free for the selected
+     * modes and CBP. Only the final result crosses the device boundary. */
+    int *device_cbp = d_bq_tmp_ + (size_t)nmb * 8;
+    if (!cuda::launch_b_select(d_bq_cand_, d_col_mv, d_col_skip, d_bq_tmp_, w, h, trb, trd,
+                               skip_sad, lambda, stream_))
+      return false;
+    if (prof_) cudaEventRecord(ev0_, stream_);
+    if (!cuda::launch_b_quantize(s.d_cur, s.d_u, s.d_v, d_next_y_, d_next_u_, d_next_v_, d_ref_,
+                                 d_ref_u_, d_ref_v_, d_bq_tmp_, mapped_b_ ? mapped_b_ : d_bq_lev_,
+                                 device_cbp, nmb, q, w, h, stream_, true, motion_quality))
+      return false;
+    if (prof_) cudaEventRecord(ev1_, stream_);
+    if ((!mapped_b_ && cudaMemcpyAsync(h_bq_lev_, d_bq_lev_, (size_t)nmb * 384 * sizeof(short),
+                                       cudaMemcpyDeviceToHost, stream_) != cudaSuccess) ||
+        cudaMemcpyAsync(h_bq_result_, d_bq_tmp_, (size_t)nmb * 9 * sizeof(int),
+                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+      return false;
+    const bool synced = bq_ev_ ? (cudaEventRecord(bq_ev_, stream_) == cudaSuccess &&
+                                  (cudaStreamQuery(stream_), cudaEventSynchronize(bq_ev_) == cudaSuccess))
+                               : (cudaStreamSynchronize(stream_) == cudaSuccess);
+    if (!synced) {
+      s.started = 0;
+      return false;
+    }
+    s.started = 0;
+    if (prof_) {
+      for (int d = 0; d < 2; d++) {
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, s.ev[d * 2], s.ev[d * 2 + 1]);
+        prof_ms_ += ms;
+      }
+      prof_calls_ += 2;
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, ev0_, ev1_);
+      bquant_ms_ += ms;
+      bquant_calls_++;
+    }
+    *choices = reinterpret_cast<const BChoice *>(h_bq_result_);
+    *levels = h_bq_lev_;
+    *cbp = h_bq_result_ + (size_t)nmb * 8;
+    return true;
+  }
+
+  bool b_quantize_slot(int slot, const unsigned char *y, const unsigned char *u,
+                       const unsigned char *v, const unsigned char *mode, const int *inter_of,
+                       const int *dx, const int *dy, const int *dx2, const int *dy2, int nmb,
+                       int n_inter, int w, int h, int q, const short **out_levels,
+                       const int **out_cbp) override {
+    if (!mode || !inter_of || !dx || !dy || !dx2 || !dy2 || !out_levels || !out_cbp || nmb <= 0 ||
+        n_inter <= 0 || n_inter > nmb || q <= 0)
+      return false;
+    if (!d_ref_ || !d_next_y_ || !d_ref_u_ || !d_next_u_ || !d_ref_v_ || !d_next_v_)
+      return false;
+    if (w <= 0 || h <= 0 || (w & 15) || (h & 15) || (w >> 4) * (h >> 4) != nmb)
+      return false;
+    const size_t ysz = (size_t)w * (size_t)h;
+    const size_t csz = ysz / 4;
+    const size_t pic = ysz + 2 * csz;
+    if (!ensure_bq(pic, (size_t)nmb))
+      return false;
+
+    const unsigned char *cy = nullptr, *cu = nullptr, *cv = nullptr;
+    if (slot >= 0 && slot < kBSlots && bslot_[slot].has_uv && bslot_[slot].mb == nmb &&
+        bslot_[slot].d_cur && bslot_[slot].d_u && bslot_[slot].d_v) {
+      cy = bslot_[slot].d_cur;
+      cu = bslot_[slot].d_u;
+      cv = bslot_[slot].d_v;
+    } else {
+      if (!y || !u || !v)
+        return false;
+      std::memcpy(h_bq_pic_, y, ysz);
+      std::memcpy(h_bq_pic_ + ysz, u, csz);
+      std::memcpy(h_bq_pic_ + ysz + csz, v, csz);
+      if (cudaMemcpyAsync(d_bq_pic_, h_bq_pic_, pic, cudaMemcpyHostToDevice, stream_) !=
+          cudaSuccess)
+        return false;
+      cy = d_bq_pic_;
+      cu = d_bq_pic_ + ysz;
+      cv = d_bq_pic_ + ysz + csz;
+    }
+
+    for (int i = 0; i < nmb; i++) {
+      h_bq_cmd_[i * 6] = (int)mode[i];
+      h_bq_cmd_[i * 6 + 1] = inter_of[i];
+      h_bq_cmd_[i * 6 + 2] = dx[i];
+      h_bq_cmd_[i * 6 + 3] = dy[i];
+      h_bq_cmd_[i * 6 + 4] = dx2[i];
+      h_bq_cmd_[i * 6 + 5] = dy2[i];
+    }
+    const size_t cmd_bytes = (size_t)nmb * 6 * sizeof(int);
+    const size_t lev_bytes = (size_t)n_inter * 384 * sizeof(short);
+    const size_t cbp_bytes = (size_t)n_inter * sizeof(int);
+    if (cudaMemcpyAsync(d_bq_cmd_, h_bq_cmd_, cmd_bytes, cudaMemcpyHostToDevice, stream_) !=
+        cudaSuccess)
+      return false;
+    if (!cuda::launch_b_quantize(cy, cu, cv, d_next_y_, d_next_u_, d_next_v_, d_ref_, d_ref_u_,
+                                 d_ref_v_, d_bq_cmd_, mapped_b_ ? mapped_b_ : d_bq_lev_, d_bq_cbp_,
+                                 nmb, q, w, h, stream_, false, motion_quality))
+      return false;
+    if ((!mapped_b_ && cudaMemcpyAsync(h_bq_lev_, d_bq_lev_, lev_bytes, cudaMemcpyDeviceToHost,
+                                       stream_) != cudaSuccess) ||
+        cudaMemcpyAsync(h_bq_cbp_, d_bq_cbp_, cbp_bytes, cudaMemcpyDeviceToHost, stream_) !=
+            cudaSuccess)
+      return false;
+    const bool synced = bq_ev_ ? (cudaEventRecord(bq_ev_, stream_) == cudaSuccess &&
+                                  (cudaStreamQuery(stream_), cudaEventSynchronize(bq_ev_) == cudaSuccess))
+                               : (cudaStreamSynchronize(stream_) == cudaSuccess);
+    if (!synced)
+      return false;
+    *out_levels = h_bq_lev_;
+    *out_cbp = h_bq_cbp_;
+    return true;
+  }
+
   bool estimate_motion(const unsigned char *cur, const unsigned char *ref,
                        int w, int h, int stride, int range, int skip_sad,
                        int *mv_xy, int *sad_out) override {
@@ -733,23 +1063,31 @@ public:
   bool supports_me() const override { return true; }
   bool supports_dct() const override { return true; }
 
-  void pin_host(void *p, size_t n) override {
-    if (!p || n == 0 || range_pinned(p, n) || npin_ >= 24)
-      return;
-    if (cudaHostRegister(p, n, cudaHostRegisterDefault) != cudaSuccess)
-      return;
+  bool pin_host(void *p, size_t n) override {
+    if (!p || n == 0)
+      return false;
+    if (range_pinned(p, n))
+      return true;
+    if (npin_ >= (int)(sizeof(pins_) / sizeof(pins_[0])))
+      return false;
+    if (cudaHostRegister(p, n, cudaHostRegisterDefault) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
     pins_[npin_++] = PinRange{p, n};
+    return true;
   }
 
 private:
   /* One B-VOP in flight: its luma, forward + backward results, and the event after both. */
   struct BSlot {
-    unsigned char *d_cur = nullptr, *h_cur = nullptr;
+    unsigned char *owned = nullptr, *d_cur = nullptr, *h_cur = nullptr;
     unsigned char *d_u = nullptr, *d_v = nullptr, *h_u = nullptr, *h_v = nullptr;
     int *d_mv = nullptr, *d_mv_src = nullptr, *d_sad = nullptr, *h_out = nullptr;
     cudaEvent_t done = nullptr, ev[4] = {};
     int mb = 0;
     int started = 0; /* bit 0 forward queued, bit 1 backward queued */
+    bool has_uv = false;
     size_t plane = 0, mbs = 0;
   };
 
@@ -799,6 +1137,7 @@ private:
   cudaEvent_t up_ch_ev_ = nullptr;
   cudaEvent_t me_done_ = nullptr;
   cudaEvent_t rd_done_ = nullptr;
+  cudaEvent_t bq_ev_ = nullptr;
   unsigned char *d_rpack_ = nullptr;
   unsigned char *h_rpack_ = nullptr;
   size_t rpack_bytes_ = 0;
@@ -807,6 +1146,19 @@ private:
   unsigned char *d_rd_pack_ = nullptr;
   unsigned char *h_rd_pack_ = nullptr;
   bool recon_adopted_ = false;
+  unsigned char *d_bq_pic_ = nullptr;
+  unsigned char *h_bq_pic_ = nullptr;
+  int *d_bq_cmd_ = nullptr;
+  int *h_bq_cmd_ = nullptr;
+  int *d_bq_cbp_ = nullptr;
+  int *h_bq_cbp_ = nullptr;
+  int *d_bq_cand_ = nullptr;
+  int *h_bq_result_ = nullptr;
+  int *d_bq_tmp_ = nullptr;
+  short *d_bq_lev_ = nullptr;
+  short *h_bq_lev_ = nullptr;
+  short *mapped_p_ = nullptr, *mapped_b_ = nullptr; /* aliases, owned by h_lev_out_ / h_bq_lev_ */
+  size_t bq_pic_ = 0, bq_nmb_ = 0;
   unsigned char *d_pre_y_ = nullptr, *d_pre_u_ = nullptr, *d_pre_v_ = nullptr;
   unsigned char *h_pre_y_ = nullptr, *h_pre_u_ = nullptr, *h_pre_v_ = nullptr;
   int *d_pre_mv_ = nullptr, *d_pre_mv_src_ = nullptr, *d_pre_sad_ = nullptr, *h_pre_out_ = nullptr;
@@ -820,7 +1172,7 @@ private:
     void *p;
     size_t n;
   };
-  PinRange pins_[24] = {};
+  PinRange pins_[128] = {};
   int npin_ = 0;
 
   bool range_pinned(const void *p, size_t n) const {
@@ -834,8 +1186,15 @@ private:
   }
 
   bool prof_ = false;
+  int *mapped_intra_ = nullptr;
+  float *mapped_choice_ = nullptr;
+  bool p_select_ready_ = false, select_on_device_ = false;
+  int selected_frames_ = 0;
+  unsigned resident_p_ = 0, resident_b_ = 0, uploaded_p_ = 0, uploaded_b_ = 0;
   cudaEvent_t ev0_ = nullptr, ev1_ = nullptr;
-  double prof_ms_ = 0.0;
+  cudaEvent_t ch_end_ = nullptr, rd_start_ = nullptr, rd_end_ = nullptr;
+  double prof_ms_ = 0.0, bquant_ms_ = 0.0;
+  int bquant_calls_ = 0;
   int prof_calls_ = 0;
   double rd_ms_ = 0.0;
   int rd_calls_ = 0;
@@ -886,6 +1245,7 @@ private:
       return false;
     if (me_done_ && cudaEventRecord(me_done_, stream_) != cudaSuccess)
       return false;
+    (void)cudaStreamQuery(stream_);
     pending_mb_ = mb;
     pending_sets_ = sets;
     pending_ = true;
@@ -918,20 +1278,18 @@ private:
   }
 
   void free_slot(BSlot &s) {
-    cudaFree(s.d_cur);
-    cudaFree(s.d_u);
-    cudaFree(s.d_v);
+    cudaFree(s.owned);
+    s.owned = nullptr;
     cudaFree(s.d_mv);
     cudaFree(s.d_mv_src);
     cudaFree(s.d_sad);
     cudaFreeHost(s.h_cur);
-    cudaFreeHost(s.h_u);
-    cudaFreeHost(s.h_v);
     cudaFreeHost(s.h_out);
     s.d_cur = s.h_cur = s.d_u = s.d_v = s.h_u = s.h_v = nullptr;
     s.d_mv = s.d_mv_src = s.d_sad = s.h_out = nullptr;
     s.plane = s.mbs = 0;
     s.started = 0;
+    s.has_uv = false;
   }
 
   bool ensure_slot(BSlot &s) {
@@ -941,15 +1299,12 @@ private:
       for (int i = 0; prof_ && i < 4; i++)
         cudaEventCreate(&s.ev[i]);
     }
-    if (s.plane == plane_bytes_ && s.mbs == mb_count_ && s.d_cur)
+    if (s.plane == plane_bytes_ && s.mbs == mb_count_ && s.owned)
       return true;
     free_slot(s);
-    if (cudaMalloc(&s.d_cur, plane_bytes_) != cudaSuccess ||
-        cudaHostAlloc(&s.h_cur, plane_bytes_, cudaHostAllocDefault) != cudaSuccess ||
-        cudaMalloc(&s.d_u, chroma_bytes_) != cudaSuccess ||
-        cudaMalloc(&s.d_v, chroma_bytes_) != cudaSuccess ||
-        cudaHostAlloc(&s.h_u, chroma_bytes_, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&s.h_v, chroma_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+    const size_t full = plane_bytes_ + 2 * chroma_bytes_;
+    if (cudaMalloc(&s.owned, full) != cudaSuccess ||
+        cudaHostAlloc(&s.h_cur, full, cudaHostAllocDefault) != cudaSuccess ||
         cudaMalloc(&s.d_mv, mb_count_ * 4 * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&s.d_mv_src, mb_count_ * 2 * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&s.d_sad, mb_count_ * 2 * sizeof(int)) != cudaSuccess ||
@@ -958,6 +1313,11 @@ private:
       free_slot(s);
       return false;
     }
+    s.d_cur = s.owned;
+    s.d_u = s.d_cur + plane_bytes_;
+    s.d_v = s.d_u + chroma_bytes_;
+    s.h_u = s.h_cur + plane_bytes_;
+    s.h_v = s.h_u + chroma_bytes_;
     s.plane = plane_bytes_;
     s.mbs = mb_count_;
     return true;
@@ -1042,6 +1402,17 @@ private:
     cudaFree(d_levels_);
     cudaFree(d_lev_out_);
     cudaFreeHost(h_lev_out_);
+    cudaFree(d_bq_pic_);
+    cudaFree(d_bq_cmd_);
+    cudaFree(d_bq_lev_);
+    cudaFree(d_bq_cbp_);
+    cudaFree(d_bq_cand_);
+    cudaFree(d_bq_tmp_);
+    cudaFreeHost(h_bq_pic_);
+    cudaFreeHost(h_bq_cmd_);
+    cudaFreeHost(h_bq_lev_);
+    cudaFreeHost(h_bq_cbp_);
+    cudaFreeHost(h_bq_result_);
     cudaFreeHost(h_rd_bits_);
     cudaFreeHost(h_rd_cbp_);
     cudaFreeHost(h_rd_dist_);
@@ -1063,6 +1434,13 @@ private:
     h_rd_bits_ = h_rd_cbp_ = nullptr;
     d_rd_dct_ = d_rd_dist_ = d_gather_ = h_rd_dist_ = h_rd_dct_ = nullptr;
     d_levels_ = d_lev_out_ = h_lev_out_ = nullptr;
+    d_bq_pic_ = h_bq_pic_ = nullptr;
+    d_bq_cmd_ = h_bq_cmd_ = nullptr;
+    d_bq_cbp_ = h_bq_cbp_ = nullptr;
+    d_bq_cand_ = h_bq_result_ = nullptr;
+    d_bq_tmp_ = nullptr;
+    d_bq_lev_ = h_bq_lev_ = nullptr;
+    bq_pic_ = bq_nmb_ = 0;
     plane_bytes_ = chroma_bytes_ = 0;
     mb_count_ = 0;
     rd_nmb_ = 0;
@@ -1203,7 +1581,7 @@ private:
     const size_t one_floats = (size_t)nmb * 384;
     if (cudaMalloc(&d_rd_dx_, n * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_rd_dy_, n * sizeof(int)) != cudaSuccess ||
-        cudaHostAlloc(&h_rd_dx_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        !alloc_mapped(&h_rd_dx_, &mapped_intra_, n * sizeof(int)) ||
         cudaHostAlloc(&h_rd_dy_, n * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
         cudaMalloc(&d_rd_pack_, n * 12) != cudaSuccess ||
         cudaHostAlloc(&h_rd_pack_, n * 12, cudaHostAllocDefault) != cudaSuccess ||
@@ -1218,9 +1596,8 @@ private:
         cudaMalloc(&d_gather_, one_floats * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_levels_, dct_floats * sizeof(short)) != cudaSuccess ||
         cudaMalloc(&d_lev_out_, one_floats * sizeof(short)) != cudaSuccess ||
-        cudaHostAlloc(&h_lev_out_, one_floats * sizeof(short), cudaHostAllocDefault) !=
-            cudaSuccess ||
-        cudaHostAlloc(&h_rd_dct_, one_floats * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
+        !alloc_mapped(&h_lev_out_, &mapped_p_, one_floats * sizeof(short)) ||
+        !alloc_mapped(&h_rd_dct_, &mapped_choice_, one_floats * sizeof(float)))
       return false;
     d_rd_dist_ = reinterpret_cast<float *>(d_rd_pack_);
     d_rd_bits_ = reinterpret_cast<int *>(d_rd_pack_ + n * sizeof(float));

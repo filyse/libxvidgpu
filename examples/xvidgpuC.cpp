@@ -32,6 +32,8 @@ static void usage() {
     "  --vbr <kbps>              same as --cbr for this encoder\n"
     "  --gop-len <n>             I-VOP period (default 100)\n"
     "  --bframes <n>             B-VOP between refs (default 2, 0 = IPPP)\n"
+    "  --motion-quality          tune motion and CUDA quantization, use Lanczos3 Y when downscaling in-process\n"
+    "  --version                 print the linked encoder version and exit\n"
     "  --codec mpeg4|xvid        only MPEG-4 Part 2\n"
     "  -f, --frames <n>          frame count (raw input)\n"
     "\n"
@@ -51,6 +53,7 @@ int main(int argc, char **argv) {
   p.keyint = 100;
   p.max_bframes = 2;
   unsigned frames = 0;
+  unsigned flags = 0;
 
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -60,6 +63,10 @@ int main(int argc, char **argv) {
       return argv[++i];
     };
 
+    if (eq(a, "--version")) {
+      std::printf("xvidgpuC %s\n", xvidgpu_version());
+      return 0;
+    }
     if (eq(a, "-h") || eq(a, "--help")) {
       usage();
       return 0;
@@ -94,6 +101,7 @@ int main(int argc, char **argv) {
     if (const char *v = take("--gop-len")) { p.keyint = std::atoi(v); continue; }
     if (const char *v = take("--keyint")) { p.keyint = std::atoi(v); continue; }
     if (const char *v = take("--bframes")) { p.max_bframes = std::atoi(v); continue; }
+    if (eq(a, "--motion-quality")) { flags |= XVIDGPU_MOTION_QUALITY; continue; }
     if (const char *v = take("--codec")) {
       if (!eq(v, "mpeg4") && !eq(v, "xvid") && !eq(v, "mpeg4asp")) {
         std::fprintf(stderr, "xvidgpuC encodes MPEG-4 Part 2 only (got --codec %s). Use NVEncC for H.264/HEVC/AV1.\n", v);
@@ -123,7 +131,7 @@ int main(int argc, char **argv) {
   job.progress = nullptr;
   job.user = nullptr;
 
-  int rc = xvidgpu_encode_file(&job);
+  int rc = xvidgpu_encode_file_ex(&job, flags);
   if (rc != 0)
     std::fprintf(stderr, "xvidgpuC: encode failed (rc=%d)\n", rc);
   return rc == 0 ? 0 : 1;

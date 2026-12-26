@@ -31,6 +31,9 @@ static void on_log(void *, const char *line) {
 }
 
 static int stop_after_two(void *) { return g_progress_calls >= 2; }
+static int stop_after_last(void *user) {
+  return g_progress_calls >= *(const int *)user;
+}
 
 static int run_cmd(const std::string &cmd, std::string *out) {
   FILE *p = popen(cmd.c_str(), "r");
@@ -106,9 +109,44 @@ int main() {
               nframes, xvidgpu_backend_name(), g_progress_calls);
 
   g_progress_calls = 0;
+  job.output_path = "job_quality.avi";
+  if (xvidgpu_encode_file_ex(&job, 2u) != -1 ||
+      xvidgpu_encode_file_ex(&job, XVIDGPU_MOTION_QUALITY) != 0 ||
+      g_progress_calls != (int)nframes) {
+    std::fprintf(stderr, "FAIL: file job flags or motion quality\n");
+    return 1;
+  }
+  if (run_cmd("ffmpeg -hide_banner -v error -xerror -i job_quality.avi -f null - 2>&1", &dec)) {
+    std::fprintf(stderr, "FAIL: motion quality AVI\n%s\n", dec.c_str());
+    return 1;
+  }
+  // Actual container decode and downscale. Reuse the process to cover
+  // rebuilding the scale tables and returning to an earlier resolution.
+  xvidgpu_job scaled = job;
+  scaled.input_path = "job_quality.avi";
+  scaled.output_path = "job_scaled.avi";
+  scaled.params.fps_num = 0;
+  scaled.params.fps_den = 0;
+  scaled.params.height = 64;
+  for (unsigned width : {96u, 80u, 96u}) {
+    scaled.params.width = width;
+    g_progress_calls = 0;
+    if (xvidgpu_encode_file_ex(&scaled, XVIDGPU_MOTION_QUALITY) != 0 ||
+        g_progress_calls != (int)nframes) {
+      std::fprintf(stderr, "FAIL: container resize to %ux64, frames=%d\n", width, g_progress_calls);
+      return 1;
+    }
+    if (run_cmd("ffprobe -v error -select_streams v:0 -count_frames "
+                "-show_entries stream=width,height,nb_read_frames -of csv=p=0 job_scaled.avi 2>&1",
+                &probe) != 0 || probe.find(std::to_string(width) + ",64,5") == std::string::npos) {
+      std::fprintf(stderr, "FAIL: resized frame size or count\n%s\n", probe.c_str());
+      return 1;
+    }
+  }
+  g_progress_calls = 0;
   job.output_path = "job_stop.avi";
   job.should_stop = stop_after_two;
-  const int src = xvidgpu_encode_file(&job);
+  const int src = xvidgpu_encode_file_ex(&job, XVIDGPU_MOTION_QUALITY);
   if (src != XVIDGPU_STOPPED) {
     std::fprintf(stderr, "FAIL: stop rc=%d (want %d)\n", src, XVIDGPU_STOPPED);
     return 1;
@@ -123,5 +161,25 @@ int main() {
     return 1;
   }
   std::printf("OK: should_stop ends the job after 2 frames, partial output removed\n");
+  // A GUI stop posted on the last progress update must still cancel the job.
+  int limit = (int)nframes;
+  job.user = &limit;
+  job.should_stop = stop_after_last;
+  g_progress_calls = 0;
+  if (xvidgpu_encode_file(&job) != XVIDGPU_STOPPED || g_progress_calls != limit) {
+    std::fprintf(stderr, "FAIL: last-frame cancellation\n");
+    return 1;
+  }
+  if (FILE *left = std::fopen("job_stop.avi", "rb")) {
+    std::fclose(left);
+    std::fprintf(stderr, "FAIL: last-frame cancellation left an AVI\n");
+    return 1;
+  }
+  limit = 0;
+  g_progress_calls = 0;
+  if (xvidgpu_encode_file(&job) != XVIDGPU_STOPPED || g_progress_calls != 0) {
+    std::fprintf(stderr, "FAIL: cancellation before first frame\n");
+    return 1;
+  }
   return 0;
 }

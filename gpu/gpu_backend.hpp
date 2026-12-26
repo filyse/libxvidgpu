@@ -10,6 +10,9 @@
 
 namespace xvidgpu {
 
+/* Values are shared by the raster selector, CUDA MC and CPU VLC. */
+enum BMode { B_SKIP = 0, B_DIRECT = 1, B_FWD = 2, B_BWD = 3, B_BI = 4 };
+
 /** Opaque device buffer (GPU-side). */
 struct GpuBuffer {
   virtual ~GpuBuffer() = default;
@@ -17,9 +20,17 @@ struct GpuBuffer {
   virtual size_t bytes() const = 0;
 };
 
+/** Host VLC and device reconstruction share the winning P mode. */
+struct PChoice {
+  short dx, dy, px, py;
+  int best, cbp;
+};
+
 /** GPU engine abstraction: init, buffers, kernels (ME, DCT). */
 struct GpuBackend {
   virtual ~GpuBackend() = default;
+  // Configured once per encoder. Concurrent jobs may use different quantizers.
+  bool motion_quality = false;
 
   /** Initialize device. Return true on success. */
   virtual bool init() = 0;
@@ -61,12 +72,14 @@ struct GpuBackend {
     return false;
   }
 
-  /** H2D + kernel only. Pair with finish_estimate_motion. Optional chroma for GPU RD. */
+  /** Pair with finish_estimate_motion. Optional device is a ready I420 frame
+   *  from the scaler, valid through the last use of this picture. */
   virtual bool start_estimate_motion(const unsigned char *cur, const unsigned char *ref,
                                      int w, int h, int stride, int range, int skip_sad,
                                      const unsigned char *cur_u = nullptr,
                                      const unsigned char *cur_v = nullptr,
-                                     int chroma_lambda = -1) {
+                                     int chroma_lambda = -1, unsigned char *device = nullptr) {
+    (void)device;
     (void)cur; (void)ref; (void)w; (void)h; (void)stride; (void)range; (void)skip_sad;
     (void)cur_u; (void)cur_v; (void)chroma_lambda;
     return false;
@@ -84,6 +97,7 @@ struct GpuBackend {
   }
 
   /**
+   * After successful select_p, pass null kind/mv/cbp to reuse its device metadata.
    * Queue reconstruction of the device reference. Inter levels are the ones just gathered
    * on the device. intra_coef is n_intra blocks of 384 shorts; intra_mb is their MB index.
    * finish_recon copies the picture to the host and swaps it in as the next reference.
@@ -143,6 +157,15 @@ struct GpuBackend {
     return false;
   }
 
+  /** Optional device selection for 3 inter candidates + intra. Fill one cost per MB
+   *  after start_rd_inter. Success also queues the gather for finish_gather_levels.
+   *  On failure fall back to finish_rd_inter and the host decision loop. */
+  virtual float *p_intra_costs() { return nullptr; }
+  virtual const PChoice *select_p(int nmb, float lambda) {
+    (void)nmb; (void)lambda;
+    return nullptr;
+  }
+
   /** Trellis of the chosen candidate. coeffs: nmb * 384 levels, cbp: one per MB.
    *  which[mb] < 0 skips that MB. */
   virtual bool rd_trellis(const int *which, int nmb, int nper, int q, float lambda, int *coeffs,
@@ -166,9 +189,10 @@ struct GpuBackend {
   /**
    * Queue gather of chosen inter levels to pinned host memory without syncing.
    * finish_gather_levels syncs and returns a pointer to the internal nmb * 384 short buffer.
+   * With coded_only, read only blocks selected by the winning candidate's CBP.
    */
-  virtual bool start_gather_levels(const int *which, int nmb, int nper) {
-    (void)which; (void)nmb; (void)nper;
+  virtual bool start_gather_levels(const int *which, int nmb, int nper, bool coded_only = false) {
+    (void)which; (void)nmb; (void)nper; (void)coded_only;
     return false;
   }
   virtual const short *finish_gather_levels() { return nullptr; }
@@ -176,15 +200,32 @@ struct GpuBackend {
   /** Number of B-VOP ME slots for start_b_me / finish_b_me. */
   static constexpr int kBSlots = 4;
 
+  /* Shared by CUDA mode selection, motion compensation and CPU VLC writing. */
+  struct BChoice {
+    int mode, cost;
+    int dx, dy, dx2, dy2, ddx, ddy;
+  };
+
   /**
    * Queue B-VOP ME of picture `slot` against the current upload_reference plane, without
    * waiting: dir 0 (forward) before the anchor's recon replaces the reference, uploading cur;
    * dir 1 (backward) after it, reusing the cur uploaded by dir 0.
    */
   virtual bool start_b_me(int slot, int dir, const unsigned char *cur, int w, int h, int stride,
-                          int range, int skip_sad) {
+                          int range, int skip_sad, const unsigned char *cur_u = nullptr,
+                          const unsigned char *cur_v = nullptr, unsigned char *device = nullptr) {
+    (void)device;
     (void)slot; (void)dir; (void)cur; (void)w; (void)h; (void)stride; (void)range;
-    (void)skip_sad;
+    (void)skip_sad; (void)cur_u; (void)cur_v;
+    return false;
+  }
+
+  /** Both ME directions must be ready. Select and quantize in one device pass.
+   *  The three outputs are indexed by MB and valid until the next B call.
+   *  Only read CBP for non-skipped MBs and levels for blocks set in that CBP. */
+  virtual bool b_encode_slot(int slot, const int *coloc_mv, const unsigned char *coloc_skip,
+                             int nmb, int w, int h, int trb, int trd, int skip_sad, int lambda,
+                             int q, const BChoice **choices, const short **levels, const int **cbp) {
     return false;
   }
 
@@ -197,6 +238,23 @@ struct GpuBackend {
                         int lambda, int *mv_fwd, int *sad_fwd, int *mv_bwd, int *sad_bwd) {
     (void)slot; (void)u; (void)v; (void)w; (void)h; (void)lambda;
     (void)mv_fwd; (void)sad_fwd; (void)mv_bwd; (void)sad_bwd;
+    return false;
+  }
+
+  /**
+   * MC + DCT + H.263 quant of a B-VOP whose mode is already chosen, reusing `slot`'s
+   * device planes when available (or uploading y/u/v if slot < 0).
+   * Writes compact `n_inter` blocks of 384 shorts and `n_inter` CBPs into internal pinned
+   * buffers and returns pointers valid until the next b_quantize_slot call.
+   */
+  virtual bool b_quantize_slot(int slot, const unsigned char *y, const unsigned char *u,
+                               const unsigned char *v, const unsigned char *mode,
+                               const int *inter_of, const int *dx, const int *dy, const int *dx2,
+                               const int *dy2, int nmb, int n_inter, int w, int h, int q,
+                               const short **out_levels, const int **out_cbp) {
+    (void)slot; (void)y; (void)u; (void)v; (void)mode; (void)inter_of;
+    (void)dx; (void)dy; (void)dx2; (void)dy2; (void)nmb; (void)n_inter;
+    (void)w; (void)h; (void)q; (void)out_levels; (void)out_cbp;
     return false;
   }
 
@@ -217,9 +275,10 @@ struct GpuBackend {
   virtual bool supports_dct() const { return false; }
 
   /** Page-lock a host buffer the encoder will upload. No-op if CUDA cannot lock it. */
-  virtual void pin_host(void *p, size_t n) {
+  virtual bool pin_host(void *p, size_t n) {
     (void)p;
     (void)n;
+    return false;
   }
 };
 

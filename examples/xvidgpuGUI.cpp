@@ -15,16 +15,13 @@
 #include <shellapi.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
-#pragma comment(linker, \
-  "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' " \
-  "version='6.0.0.0' processorArchitecture='*' " \
-  "publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #ifndef IDI_APP
 #define IDI_APP 101
@@ -46,6 +43,7 @@ enum {
   ID_STATUS,
   ID_LOG,
   ID_OPEN,
+  ID_MOTION_QUALITY,
   ID_STOP
 };
 
@@ -57,11 +55,13 @@ enum {
 
 struct Gui {
   HWND wnd{}, in{}, out{}, bitrate{}, gop{}, fps{}, w{}, h{}, frames{};
-  HWND encode{}, open{}, stop{}, prog{}, status{}, log{}, engine{};
+  HWND encode{}, open{}, stop{}, motion_quality{}, prog{}, status{}, log{}, engine{};
   HFONT font{}, bold{};
   bool busy = false;
   bool backend_shown = false;
   bool close_after_stop = false;
+  bool partial_removed = false;
+  std::string final_fps;
   std::atomic<bool> stop_requested{false};
 };
 
@@ -80,6 +80,8 @@ struct JobArgs {
   std::string out;
   xvidgpu_params p;
   unsigned frames;
+  unsigned flags;
+  std::chrono::steady_clock::time_point next_progress{}, next_log{};
 };
 
 static Gui g;
@@ -164,6 +166,8 @@ static bool output_written_by_us(const wchar_t *path) {
 static void set_busy(bool busy) {
   g.busy = busy;
   EnableWindow(g.stop, busy);
+  EnableWindow(GetDlgItem(g.wnd, ID_BROWSE_IN), !busy);
+  EnableWindow(GetDlgItem(g.wnd, ID_BROWSE_OUT), !busy);
   EnableWindow(g.encode, !busy);
   EnableWindow(g.in, !busy);
   EnableWindow(g.out, !busy);
@@ -173,12 +177,22 @@ static void set_busy(bool busy) {
   EnableWindow(g.w, !busy);
   EnableWindow(g.h, !busy);
   EnableWindow(g.frames, !busy);
+  EnableWindow(g.motion_quality, !busy);
   if (!busy)
     EnableWindow(g.open, TRUE);
 }
 
 static void append_log(const wchar_t *line) {
-  const int len = GetWindowTextLengthW(g.log);
+  int len = GetWindowTextLengthW(g.log);
+  // Bound edit-control layout cost across long jobs and repeated encodes.
+  if (len > 65536) {
+    const LRESULT cut = SendMessageW(g.log, EM_LINEINDEX, 256, 0);
+    if (cut > 0) {
+      SendMessageW(g.log, EM_SETSEL, 0, cut);
+      SendMessageW(g.log, EM_REPLACESEL, FALSE, (LPARAM)L"");
+      len = GetWindowTextLengthW(g.log);
+    }
+  }
   SendMessageW(g.log, EM_SETSEL, (WPARAM)len, (LPARAM)len);
   SendMessageW(g.log, EM_REPLACESEL, FALSE, (LPARAM)line);
   SendMessageW(g.log, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
@@ -237,18 +251,33 @@ static bool browse_save() {
 
 static void on_progress_cb(void *user, double percent, unsigned frame, unsigned total,
                            double fps, double eta_sec, unsigned long long bytes_out) {
+  // Posted messages take precedence over mouse input. Throttle on the
+  // producer thread, before allocating or posting anything to the GUI.
+  auto *a = static_cast<JobArgs *>(user);
+  const auto now = std::chrono::steady_clock::now();
+  if (g.stop_requested || now < a->next_progress)
+    return;
+  a->next_progress = now + std::chrono::milliseconds(100);
   auto *m = new ProgMsg{percent, frame, total, fps, eta_sec, bytes_out};
-  PostMessageW((HWND)user, WM_APP_PROGRESS, 0, (LPARAM)m);
+  if (!PostMessageW(a->hwnd, WM_APP_PROGRESS, 0, (LPARAM)m))
+    delete m;
 }
 
 static void on_log_cb(void *user, const char *line) {
-  const size_t n = line ? std::strlen(line) + 1 : 1;
+  auto *a = static_cast<JobArgs *>(user);
+  if (!line)
+    return;
+  if (line[0] == '[' && std::strstr(line, " frames: ")) {
+    const auto now = std::chrono::steady_clock::now();
+    if (g.stop_requested || now < a->next_log)
+      return;
+    a->next_log = now + std::chrono::milliseconds(500);
+  }
+  const size_t n = std::strlen(line) + 1;
   char *copy = new char[n];
-  if (line)
-    std::memcpy(copy, line, n);
-  else
-    copy[0] = 0;
-  PostMessageW((HWND)user, WM_APP_LOG, 0, (LPARAM)copy);
+  std::memcpy(copy, line, n);
+  if (!PostMessageW(a->hwnd, WM_APP_LOG, 0, (LPARAM)copy))
+    delete[] copy;
 }
 
 static int should_stop_cb(void *) { return g.stop_requested.load() ? 1 : 0; }
@@ -263,8 +292,8 @@ static DWORD WINAPI encode_thread(void *arg) {
   job.frames = a->frames;
   job.progress = on_progress_cb;
   job.log = on_log_cb;
-  job.user = a->hwnd;
-  const int rc = xvidgpu_encode_file(&job);
+  job.user = a;
+  const int rc = xvidgpu_encode_file_ex(&job, a->flags);
   PostMessageW(a->hwnd, WM_APP_DONE, (WPARAM)(INT_PTR)rc, 0);
   delete a;
   return 0;
@@ -296,10 +325,15 @@ static void start_encode() {
   args->p.width = get_uint_or_zero(g.w);
   args->p.height = get_uint_or_zero(g.h);
   args->frames = get_uint_or_zero(g.frames);
+  if (SendMessageW(g.motion_quality, BM_GETCHECK, 0, 0) == BST_CHECKED)
+    args->flags |= XVIDGPU_MOTION_QUALITY;
 
   SendMessageW(g.prog, PBM_SETPOS, 0, 0);
   SetWindowTextW(g.status, from_utf8("Кодирование...").c_str());
   g.stop_requested = false;
+  g.close_after_stop = false;
+  g.partial_removed = false;
+  g.final_fps.clear();
   g.backend_shown = false;
   set_busy(true);
   EnableWindow(g.open, FALSE);
@@ -371,12 +405,17 @@ static void layout(HWND hwnd) {
   add_static(hwnd, "кадры", 508, 120, 44, 22);
   g.frames = add_edit(hwnd, ID_FRAMES, L"0", 554, 118, 46, 24);
 
-  add_static(hwnd, "fps 0 = как в исходнике. ffmpeg только декодирует вход (NVDEC) и вклеивает MP3.",
+  add_static(hwnd, "fps 0 = как в исходнике. Декод входа (NVDEC+CPU) и MP3 192 kbps идут в процессе.",
              16, 152, 584, 18);
 
   g.encode = add_btn(hwnd, ID_ENCODE, "Кодировать в AVI", 16, 180, 176, 32);
   g.stop = add_btn(hwnd, ID_STOP, "Стоп", 200, 180, 100, 32);
   g.open = add_btn(hwnd, ID_OPEN, "Открыть AVI", 308, 180, 120, 32);
+  g.motion_quality = CreateWindowExW(0, L"BUTTON", L"Чище движение",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, S(444), S(182), S(156), S(28),
+      hwnd, (HMENU)ID_MOTION_QUALITY, GetModuleHandleW(nullptr), nullptr);
+  SendMessageW(g.motion_quality, WM_SETFONT, (WPARAM)g.font, TRUE);
+  SendMessageW(g.motion_quality, BM_SETCHECK, BST_CHECKED, 0);
   EnableWindow(g.open, FALSE);
   EnableWindow(g.stop, FALSE);
 
@@ -482,7 +521,20 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
   case WM_APP_LOG: {
     char *line = (char *)lParam;
-    append_log(from_utf8(line).c_str());
+    // Keep the final job rate (including the audio tail) visible after completion.
+    if (std::strncmp(line, "encoded ", 8) == 0) {
+      const char *p = std::strstr(line, " bytes, ");
+      if (p) {
+        p += 8;
+        const char *end = std::strstr(p, " fps");
+        if (end && end > p)
+          g.final_fps.assign(p, end);
+      }
+    }
+    if (std::strstr(line, "partial output removed"))
+      g.partial_removed = true;
+    if (!g.stop_requested || line[0] != '[')
+      append_log(from_utf8(line).c_str());
     delete[] line;
     return 0;
   }
@@ -496,7 +548,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     if (rc == XVIDGPU_STOPPED) {
       SendMessageW(g.prog, PBM_SETPOS, 0, 0);
-      SetWindowTextW(g.status, from_utf8("Остановлено. Недописанный файл удалён.").c_str());
+      SetWindowTextW(g.status, from_utf8(g.partial_removed
+          ? "Остановлено. Недописанный файл удалён." : "Остановлено.").c_str());
       EnableWindow(g.open, FALSE);
     } else if (rc == 0) {
       SendMessageW(g.prog, PBM_SETPOS, 1000, 0);
@@ -504,10 +557,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       GetWindowTextW(g.out, path, MAX_PATH);
       const bool ours = output_written_by_us(path);
       char line[200];
+      const std::string speed = g.final_fps.empty() ? "" : "  " + g.final_fps + " FPS";
       std::snprintf(line, sizeof(line),
-                    ours ? "Готово. Проверено: видеопоток записан libxvidgpu %s (ME %s)."
-                         : "Готово, но в файле не найдена подпись libxvidgpu %s (ME %s)!",
-                    xvidgpu_version(),
+                    ours ? "Готово.%s   •   libxvidgpu %s (ME %s)"
+                         : "Готово.%s   В AVI не найдена подпись libxvidgpu %s (ME %s).",
+                    speed.c_str(), xvidgpu_version(),
                     std::strcmp(xvidgpu_backend_name(), "cuda") ? "CPU" : "CUDA");
       SetWindowTextW(g.status, from_utf8(line).c_str());
       append_log(from_utf8(line).c_str());
@@ -547,7 +601,40 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+/* Common Controls 6 is activated after the process starts. If it is requested
+ * from the startup manifest and WinSxS cannot load that assembly, Windows
+ * kills the process before wWinMain with a side-by-side configuration error. */
+static HANDLE g_actctx = nullptr;
+static ULONG_PTR g_actctx_cookie = 0;
+
+static void activate_visual_styles(HINSTANCE inst) {
+  ACTCTXW ctx = {};
+  ctx.cbSize = sizeof(ctx);
+  ctx.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_HMODULE_VALID;
+  ctx.lpResourceName = MAKEINTRESOURCEW(2);
+  ctx.hModule = inst;
+  HANDLE act = CreateActCtxW(&ctx);
+  if (act == INVALID_HANDLE_VALUE)
+    return;
+  ULONG_PTR cookie = 0;
+  if (!ActivateActCtx(act, &cookie)) {
+    ReleaseActCtx(act);
+    return;
+  }
+  g_actctx = act;
+  g_actctx_cookie = cookie;
+}
+
+static void release_visual_styles() {
+  if (!g_actctx)
+    return;
+  DeactivateActCtx(0, g_actctx_cookie);
+  ReleaseActCtx(g_actctx);
+  g_actctx = nullptr;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+  activate_visual_styles(inst);
   SetProcessDPIAware();
   g_dpi = system_dpi();
 
@@ -578,10 +665,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0)) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && g.busy) {
+      request_stop();
+      continue;
+    }
     if (!IsDialogMessageW(hwnd, &msg)) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
   }
+  release_visual_styles();
   return (int)msg.wParam;
 }

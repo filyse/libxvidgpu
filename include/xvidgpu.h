@@ -56,6 +56,12 @@ typedef struct xvidgpu_output {
  */
 XVIDGPU_API xvidgpu_encoder *xvidgpu_encoder_create(const xvidgpu_params *params);
 
+/** Spend more bits on poorly predicted motion. CUDA adjusts inter quantization
+ *  by frequency and local contrast. In-process CUDA downscaling also adapts
+ *  luma sharpening. Flags apply only to this encoder/job. */
+#define XVIDGPU_MOTION_QUALITY 1u
+XVIDGPU_API xvidgpu_encoder *xvidgpu_encoder_create_ex(const xvidgpu_params *params, unsigned flags);
+
 /**
  * Destroy encoder and free resources.
  */
@@ -72,7 +78,7 @@ XVIDGPU_API int xvidgpu_encode(xvidgpu_encoder *enc, const xvidgpu_frame *frame,
  */
 XVIDGPU_API int xvidgpu_flush(xvidgpu_encoder *enc, xvidgpu_output *out);
 
-/** Library version string, e.g. "0.36.2". */
+/** Library version as a NUL-terminated major.minor.patch string. */
 XVIDGPU_API const char *xvidgpu_version(void);
 
 /**
@@ -113,7 +119,7 @@ typedef struct xvidgpu_job {
   xvidgpu_progress_fn progress;
   xvidgpu_log_fn log;
   void *user;
-  /** Optional. Polled once per frame from the encoding thread; nonzero stops the job,
+  /** Optional. Polled by the encoding thread between frames and during waits. Nonzero stops the job,
    *  removes the partial output and makes xvidgpu_encode_file return XVIDGPU_STOPPED. */
   int (*should_stop)(void *user);
 } xvidgpu_job;
@@ -122,6 +128,8 @@ typedef struct xvidgpu_job {
 
 /** Encode a file. Returns 0 on success, XVIDGPU_STOPPED if stopped, negative on error. */
 XVIDGPU_API int xvidgpu_encode_file(const xvidgpu_job *job);
+/** As above, with 0 (legacy behavior) or XVIDGPU_MOTION_QUALITY. */
+XVIDGPU_API int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags);
 
 #ifdef __cplusplus
 }
