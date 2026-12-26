@@ -23,7 +23,7 @@
 namespace xvidgpu {
 unsigned char *reserve_scaled_frames(xvidgpu_encoder *enc, size_t bytes);
 int prefetch_motion(xvidgpu_encoder *enc, const unsigned char *y);
-int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, int motion,
+int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, int motion, int future,
                     std::shared_ptr<unsigned char> device, xvidgpu_output *out);
 bool pin_frame(xvidgpu_encoder *enc, void *p, size_t n);
 bool warm_pic_pool(xvidgpu_encoder *enc, bool pin);
@@ -1101,13 +1101,18 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
     total = (unsigned)(probed.duration * (double)p.fps_num / (double)(p.fps_den ? p.fps_den : 1) + 0.5);
   if (want_avi && total)
     avi.reserve_frames(total);
-  static constexpr int kAhead = 8;
+  static constexpr int kPrefetch = 8, kLookahead = 16;
+  const int lookahead = (flags & XVIDGPU_MOTION_QUALITY) && p.bitrate_kbps && p.max_bframes > 0 &&
+                        ysz <= 720u * 576u ? kLookahead : 0;
+  if (lookahead)
+    emit_log(job, "quality: 16-frame motion lookahead for P quantization");
+  const int queue_size = kPrefetch + lookahead;
   struct Ahead {
     std::mutex mu;
     std::condition_variable cv;
-    std::vector<unsigned char> slot[kAhead];
-    int motion[kAhead] = {};
-    DeviceFrame device[kAhead];
+    std::vector<unsigned char> slot[kPrefetch + kLookahead];
+    int motion[kPrefetch + kLookahead] = {};
+    DeviceFrame device[kPrefetch + kLookahead];
     int n = 0;
     int r = 0;
     int w = 0;
@@ -1115,14 +1120,14 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
     bool eof = false;
     int eof_rd = 1;
   } ahead;
-  for (auto &s : ahead.slot)
-    s.resize(framesz);
+  for (int i = 0; i < queue_size; ++i)
+    ahead.slot[i].resize(framesz);
   const bool use_pin = std::getenv("XVIDGPU_NO_PIN") == nullptr;
   bool pinned = xvidgpu::warm_pic_pool(enc, use_pin);
   if (use_pin) {
     pinned &= xvidgpu::pin_frame(enc, yuv.data(), framesz);
-    for (auto &s : ahead.slot)
-      pinned &= xvidgpu::pin_frame(enc, s.data(), s.size());
+    for (int i = 0; i < queue_size; ++i)
+      pinned &= xvidgpu::pin_frame(enc, ahead.slot[i].data(), framesz);
   }
 #ifdef XVIDGPU_LAVC
   if (lavc_on && framesz && !std::getenv("XVIDGPU_NO_RESIDENT")) {
@@ -1170,14 +1175,14 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
   const auto t0 = std::chrono::steady_clock::now();
 
   // Use the same cancellable wait for the first frame as for every later one.
-  int motion = -1;
+  int motion = -1, future = -1;
   DeviceFrame device;
   std::thread pre([&] {
     for (;;) {
       int idx = 0;
       {
         std::unique_lock<std::mutex> lk(ahead.mu);
-        ahead.cv.wait(lk, [&] { return ahead.quit || ahead.n < kAhead; });
+        ahead.cv.wait(lk, [&] { return ahead.quit || ahead.n < queue_size; });
         if (ahead.quit)
           return;
         idx = ahead.w;
@@ -1204,7 +1209,7 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
       hf.stride_u = (int)(p.width / 2);
       hf.stride_v = hf.stride_u;
       xvidgpu_hint_next_frame(enc, &hf);
-      ahead.w = (ahead.w + 1) % kAhead;
+      ahead.w = (ahead.w + 1) % queue_size;
       ahead.n++;
       ahead.cv.notify_all();
     }
@@ -1212,7 +1217,10 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
   int pre_rd = 1;
   auto take_next = [&]() -> bool {
     std::unique_lock<std::mutex> lk(ahead.mu);
-    auto ready = [&] { return ahead.n > 0 || ahead.eof || ahead.quit; };
+    // Respect an explicit frame limit even if the file contains more frames.
+    const int depth = job->frames && job->frames - encoded <= (unsigned)lookahead
+                          ? (int)(job->frames - encoded - 1) : lookahead;
+    auto ready = [&] { return ahead.n > depth || ahead.eof || ahead.quit; };
     if (!ready()) {
       std::chrono::steady_clock::time_point t;
       if (profile)
@@ -1236,10 +1244,22 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
       return false;
     }
     const int idx = ahead.r;
-    ahead.r = (ahead.r + 1) % kAhead;
+    ahead.r = (ahead.r + 1) % queue_size;
     ahead.n--;
     yuv.swap(ahead.slot[idx]);
     motion = ahead.motion[idx];
+    // Sample only published slots. Stop at a likely scene boundary and
+    // fade the forecast as the available window shrinks at EOF.
+    future = -1;
+    int sum = 0, count = 0;
+    for (; count < depth && count < ahead.n; ++count) {
+      const int m = ahead.motion[(ahead.r + count) % queue_size];
+      if (m < 0 || m >= 160)
+        break;
+      sum += m < 80 ? m : 80;
+    }
+    if (count)
+      future = (sum + (kLookahead - count) * 40) / kLookahead;
     device = std::move(ahead.device[idx]);
     lk.unlock();
     pre_rd = 0;
@@ -1277,7 +1297,7 @@ int xvidgpu_encode_file_ex(const xvidgpu_job *job, unsigned flags) {
       break;
 
     xvidgpu_output chunk = {};
-    if (xvidgpu::encode_exchange(enc, yuv, motion, std::move(device), &chunk) != 0) {
+    if (xvidgpu::encode_exchange(enc, yuv, motion, future, std::move(device), &chunk) != 0) {
       stop_pre();
       xvidgpu_encoder_destroy(enc);
       close_in();

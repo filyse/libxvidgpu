@@ -89,6 +89,7 @@ struct PendingPic {
   unsigned display = 0;
   /* Half-res motion-compensated SAD vs the previous source frame, x16 per pixel. */
   int motion = 0;
+  int future = -1;  // Mean motion forecast, -1 for a frame with no lookahead.
   bool use_preload = false;
   int cut_gen = -1;
   bool cut_val = false;
@@ -3182,11 +3183,17 @@ static void apply_plate_q(EncoderImpl *impl, bool b_vop) {
 
 // motion is the half-resolution prediction error, in sixteenths per pixel.
 // Use the current frame to react to a sudden movement before the ABR model
-// catches up. Raise q by up to 11.7% on easy frames and
-// reduce q by at most 18% on hard ones. RC accounts for the actual q and bits.
-static int motion_quant(const RateControl &rc, int motion) {
+// catches up. The optional forecast adjusts the scale by -13.5 to +8.1
+// percentage points. RC accounts for the actual quantizer and coded bits.
+static int motion_quant(const RateControl &rc, int motion, int future = -1) {
   const float weight = std::clamp((motion - 40.f) / 26.f, -0.65f, 1.f);
-  return std::clamp((int)std::lround(rc.qf * (1.f - weight * 0.18f)), rc.min_q, rc.max_q);
+  float scale = 1.f - weight * .18f;
+  if (future >= 0) {
+    const float trend = std::clamp((future - 40.f) / 32.f, -.6f, 1.f);
+    // Bank bits on the approach to motion, spend on sustained motion.
+    scale += trend * (.045f - .18f * std::max(0.f, weight));
+  }
+  return std::clamp((int)std::lround(rc.qf * scale), rc.min_q, rc.max_q);
 }
 
 static void encode_anchor_now(xvidgpu_encoder *enc, EncoderImpl *impl, const PendingPic &pic,
@@ -3211,7 +3218,7 @@ static void encode_anchor_now(xvidgpu_encoder *enc, EncoderImpl *impl, const Pen
   }
   impl->qscale = intra ? impl->rc.q_for_intra() : impl->rc.q;
   if (!intra && impl->rc.enabled && impl->gpu->motion_quality)
-    impl->qscale = motion_quant(impl->rc, pic.motion);
+    impl->qscale = motion_quant(impl->rc, pic.motion, pic.future);
   apply_plate_q(impl, false);
   impl->stat_skip = impl->stat_intra = impl->stat_inter = 0;
   impl->stat_sad = impl->stat_absmv = 0;
@@ -3494,6 +3501,7 @@ static int ingest_frame(xvidgpu_encoder *enc, EncoderImpl *impl, const xvidgpu_f
   const unsigned w = enc->params.width, h = enc->params.height;
   ensure_planes(impl, w, h);
   PendingPic pic = take_pic(impl);
+  pic.future = -1;
   pic.display = impl->next_display++;
   pic.cut_gen = -1;
   const int sy = frame->stride_y ? frame->stride_y : (int)w;
@@ -3577,7 +3585,7 @@ int prefetch_motion(xvidgpu_encoder *enc, const unsigned char *y) {
 
 /* Job path: the contiguous I420 buffer becomes the pending frame. The vector handed back
  * is storage the caller fills with the next frame. */
-int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, int motion,
+int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, int motion, int future,
                     std::shared_ptr<unsigned char> device, xvidgpu_output *out) {
   if (!enc || !out || !enc->impl)
     return -1;
@@ -3605,6 +3613,7 @@ int encode_exchange(xvidgpu_encoder *enc, std::vector<unsigned char> &yuv, int m
   pic.ysz = ysz;
   pic.uvsz = ysz / 4;
   pic.buf.swap(yuv);
+  pic.future = future;
   pic.device = std::move(device);
   if (yuv.size() != framesz)
     yuv.resize(framesz);

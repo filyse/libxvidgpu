@@ -3,8 +3,9 @@
 | Документ | Зачем |
 |----------|--------|
 | [../CONTEXT.md](../CONTEXT.md) | Словарь: Encoder, VOP, Compatibility, GpuBackend |
-| [SPEC.md](SPEC.md) | Спецификация 0.41.0, вход, выход и ограничения |
-| [releases/v0.41.0.md](releases/v0.41.0.md) | Изменения с предыдущей публикации |
+| [SPEC.md](SPEC.md) | Спецификация 0.42.0, вход, выход и ограничения |
+| [releases/v0.42.0.md](releases/v0.42.0.md) | Изменения режима качества |
+| [releases/v0.41.0.md](releases/v0.41.0.md) | Изменения предыдущей версии |
 | [STATUS.md](STATUS.md) | Замеры качества и скорости, методика сравнения |
 | [PORTABLE.md](PORTABLE.md) | Папка exe+dll+ffmpeg для чужой машины |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Швы, модули, поток кадра |

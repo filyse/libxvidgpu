@@ -857,6 +857,70 @@ __device__ __forceinline__ void rd_predict(const int *mv, int mvi, int mx, int m
 
 /* One block per MB, 32 threads. Prediction in shared memory; every thread takes part in the
  * separable DCT so the transform does not spill through local memory. */
+// Bounded trellis over the last three nonzero AC symbols. Eight lanes
+// score all keep/reduce paths. Walk backwards to price the merged runs
+// and the LAST flag, including the unchanged prefix's final symbol.
+__device__ __forceinline__ void tail_rd(const float *dct, int *lev, float *err, short *out,
+                                         uint64_t mask, int q, float lambda) {
+  const int lane = threadIdx.x;
+  const int add = (q - 1) | 1;
+  // Protect DC and the first five AC coefficients (zigzag indices 0..5).
+  constexpr uint64_t high = ~63ull;
+  if (!(mask & high))
+    return;
+  int next = -1, next_lev = 0, last = 1, bits = 0;
+  float penalty = 0.f;
+  uint64_t left = mask;
+  int pos = -1;
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    if (!(left & high))
+      break;
+    const int z = 63 - __clzll(left);
+    left ^= 1ull << z;
+    const int i = kZz[z];
+    const int old = lev[i];
+    const bool reduce = (lane >> k) & 1;
+    const int v = reduce ? old - (old > 0 ? 1 : -1) : old;
+    if (k == lane)
+      pos = i;
+    if (reduce) {
+      const float diff = dct[i] - (2 * q * v + (v > 0 ? add : (v < 0 ? -add : 0)));
+      penalty += diff * diff - err[i];
+    }
+    if (v) {
+      if (next >= 0)
+        bits += rl_bits_dev(next - z - 1, next_lev, last);
+      last = next < 0;
+      next = z;
+      next_lev = v;
+    }
+  }
+  const int pre = left ? 63 - __clzll(left) : -1;
+  if (next >= 0)
+    bits += rl_bits_dev(next - pre - 1, next_lev, last);
+  if (pre >= 0) {
+    left ^= 1ull << pre;
+    const int before = left ? 63 - __clzll(left) : -1;
+    bits += rl_bits_dev(pre - before - 1, lev[kZz[pre]], next < 0);
+  }
+  float cost = penalty + lambda * bits;
+  const float own = cost;
+#pragma unroll
+  for (int step = 4; step; step >>= 1)
+    cost = fminf(cost, __shfl_xor_sync(0xffffffffu, cost, step));
+  // In a tie the lower mask wins, preferring the original quantization.
+  const int path = __ffs(__ballot_sync(0xffffffffu, own == cost)) - 1;
+  if (pos >= 0 && (path & (1 << lane))) {
+    const int v = lev[pos] - (lev[pos] > 0 ? 1 : -1);
+    lev[pos] = v;
+    out[pos] = (short)v;
+    const float e = dct[pos] - (2 * q * v + (v > 0 ? add : (v < 0 ? -add : 0)));
+    err[pos] = e * e;
+  }
+  __syncwarp();
+}
+
 __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
                               const unsigned char *__restrict__ ref_y,
                               const unsigned char *__restrict__ cur_u,
@@ -1088,6 +1152,13 @@ __global__ void rd_dct_kernel(const unsigned char *__restrict__ cur_y,
       __syncthreads();
       const int z0 = kZz[tid];
       const int z1 = kZz[tid + 32];
+      if (motion_quality && blk < 4 && k == 0 && q >= 2) {
+        const unsigned lo = __ballot_sync(0xffffffffu, sLev[z0] != 0);
+        const unsigned hi = __ballot_sync(0xffffffffu, sLev[z1] != 0);
+        // Keep secondary predictors cheap. Only refine the ME candidate.
+        constexpr float lambda = .55f;
+        tail_rd(a, sLev, sErr, levels + lev_base, lo | ((uint64_t)hi << 32), q, lambda * q * q);
+      }
       const int lv0 = sLev[z0];
       const int lv1 = sLev[z1];
       const unsigned mlo = __ballot_sync(0xffffffffu, lv0 != 0);
@@ -2560,7 +2631,7 @@ __global__ void lanczos_horizontal(const float *__restrict__ tmp, float *__restr
 }
 
 __global__ void detail_y_kernel(const float *__restrict__ src, unsigned char *__restrict__ dst,
-                                 int w, int h, bool sharp) {
+                                 int w, int h, bool sharp, const float *prev) {
   const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
   if (x >= w || y >= h)
@@ -2582,7 +2653,19 @@ __global__ void detail_y_kernel(const float *__restrict__ src, unsigned char *__
     const float diff = (c - sum * (1.f / 256.f)) * .45f;
     const float mag = fabsf(diff);
     const float boost = fminf(mag, 21.f) + fmaxf(0.f, mag - 21.f) * .25f;
-    corrected += copysignf(boost * __saturatef(mag * .8f), diff);
+    float gain = 1.02f;
+    if (prev) {
+      // Only modulate detail gain. Never blend pixels from the previous frame.
+      // A five-sample cross keeps isolated fluctuations from driving the gain.
+      const int i = y * w + x;
+      const int l = x ? i - 1 : i, r = x + 1 < w ? i + 1 : i;
+      const int u = y ? i - w : i, d = y + 1 < h ? i + w : i;
+      const float delta = (fabsf(c - prev[i]) + fabsf(src[l] - prev[l]) +
+                           fabsf(src[r] - prev[r]) + fabsf(src[u] - prev[u]) +
+                           fabsf(src[d] - prev[d])) * .2f;
+      gain -= .43f * __saturatef((delta - 8.f) / 19.f);
+    }
+    corrected += copysignf(boost * gain * __saturatef(mag * .8f), diff);
   }
   const int o = __float2int_rn(corrected);
   dst[y * w + x] = (unsigned char)max(0, min(255, o));
@@ -2619,6 +2702,7 @@ __global__ void unsharp_y_kernel(const unsigned char *src, unsigned char *dst, i
 // Each decoder uses one stream for all its slots. The temporary planes
 // can be reused as soon as the next scale starts on that same stream.
 struct LumaScale {
+  float *prev = nullptr;
   float *data = nullptr;
   int sw = 0, sh = 0, dw = 0, dh = 0;
 };
@@ -2626,7 +2710,7 @@ struct LumaScale {
 LumaScale g_nv12_luma, g_i420_luma;
 
 static bool scale_luma(LumaScale &s, cudaStream_t stream, const unsigned char *src, int pitch,
-                       int sw, int sh, int dw, int dh, bool high, float norm, bool sharp,
+                       int sw, int sh, int dw, int dh, bool high, float norm, bool sharp, bool compare,
                        unsigned char *dst) {
   const int tx = sw > dw ? (6 * sw + dw - 1) / dw : 6;
   const int ty = sh > dh ? (6 * sh + dh - 1) / dh : 6;
@@ -2635,7 +2719,7 @@ static bool scale_luma(LumaScale &s, cudaStream_t stream, const unsigned char *s
   if (!s.data || s.sw != sw || s.sh != sh || s.dw != dw || s.dh != dh) {
     cudaFree(s.data);
     s = {};
-    const size_t count = nx + ny + (size_t)(sw + dw) * dh;
+    const size_t count = nx + ny + (size_t)(sw + 2 * dw) * dh;
     if (cudaMalloc(&s.data, count * sizeof(float)) != cudaSuccess)
       return false;
     cuda::lanczos_table<<<(dw + 127) / 128, 128, 0, stream>>>(s.data, sw, dw, tx);
@@ -2648,7 +2732,10 @@ static bool scale_luma(LumaScale &s, cudaStream_t stream, const unsigned char *s
     s.dh = dh;
   }
   float *tmp = s.data + nx + ny;
+  // Both buffers belong to a single ordered scaler stream.
   float *scaled = tmp + (size_t)sw * dh;
+  if (scaled == s.prev)
+    scaled += (size_t)dw * dh;
   dim3 block(32, 8);
   dim3 vertical((sw + 31) / 32, (dh + 7) / 8);
   dim3 grid((dw + 31) / 32, (dh + 7) / 8);
@@ -2659,7 +2746,9 @@ static bool scale_luma(LumaScale &s, cudaStream_t stream, const unsigned char *s
     cuda::lanczos_vertical<unsigned char><<<vertical, block, 0, stream>>>(
         src, pitch, tmp, sw, sh, dh, s.data + nx, ty, 1.f);
   cuda::lanczos_horizontal<<<grid, block, 0, stream>>>(tmp, scaled, sw, dw, dh, s.data, tx);
-  cuda::detail_y_kernel<<<grid, block, 0, stream>>>(scaled, dst, dw, dh, sharp);
+  cuda::detail_y_kernel<<<grid, block, 0, stream>>>(scaled, dst, dw, dh, sharp,
+                                                     compare ? s.prev : nullptr);
+  s.prev = scaled;
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2741,7 +2830,7 @@ bool i420_slot_fit(I420Slot &s, size_t sfsz, int dw, int dh) {
 
 int cuda_nv12_launch(int slot, void *src_stream, const void *y_dev, int y_pitch,
                      const void *uv_dev, int uv_pitch, int sw, int sh, int dw, int dh,
-                     bool sharp, bool adaptive, bool p010, unsigned char *dst, unsigned char *device) {
+                     bool sharp, bool adaptive, bool compare, bool p010, unsigned char *dst, unsigned char *device) {
   const int min_pitch = p010 ? sw * 2 : sw;
   if (slot < 0 || slot >= kScaleSlots || !y_dev || !uv_dev || sw < 2 || sh < 2 || dw < 2 ||
       dh < 2 || (dw & 1) || (dh & 1) || y_pitch < min_pitch || uv_pitch < min_pitch)
@@ -2764,7 +2853,7 @@ int cuda_nv12_launch(int slot, void *src_stream, const void *y_dev, int y_pitch,
   dim3 grid((dw + 15) / 16, (dh + 15) / 16);
   const bool detail = adaptive && (sw > dw || sh > dh);
   if (detail && !scale_luma(g_nv12_luma, g_nv12_stream, (const unsigned char *)y_dev, y_pitch, sw, sh,
-                             dw, dh, p010, 1.f / 256.f, sharp, d_y)) {
+                             dw, dh, p010, 1.f / 256.f, sharp, compare, d_y)) {
     cudaStreamSynchronize(g_nv12_stream);
     return 0;
   }
@@ -2809,7 +2898,7 @@ static void copy_rows(unsigned char *dst, int dpitch, const unsigned char *src, 
 
 int cuda_i420_launch(int slot, const unsigned char *y, int y_pitch, const unsigned char *u,
                      int u_pitch, const unsigned char *v, int v_pitch, int sw, int sh, int dw,
-                     int dh, bool sharp, bool adaptive, bool p10, unsigned char *dst, unsigned char *device) {
+                     int dh, bool sharp, bool adaptive, bool compare, bool p10, unsigned char *dst, unsigned char *device) {
   if (slot < 0 || slot >= kScaleSlots || !y || !u || !v || sw < 2 || sh < 2 || dw < 2 || dh < 2 ||
       (sw & 1) || (sh & 1) || (dw & 1) || (dh & 1))
     return 0;
@@ -2839,7 +2928,7 @@ int cuda_i420_launch(int slot, const unsigned char *y, int y_pitch, const unsign
   dim3 grid((dw + 15) / 16, (dh + 15) / 16);
   const bool detail = adaptive && (sw > dw || sh > dh);
   if (detail && !scale_luma(g_i420_luma, g_i420_stream, s.d_src, sw * bpp, sw, sh,
-                             dw, dh, p10, .25f, sharp, d_y)) {
+                             dw, dh, p10, .25f, sharp, compare, d_y)) {
     cudaStreamSynchronize(g_i420_stream);
     return 0;
   }

@@ -48,13 +48,13 @@ namespace xvidgpu {
 int cuda_bind_primary();
 int cuda_nv12_launch(int slot, void *src_stream, const void *y_dev, int y_pitch,
                      const void *uv_dev, int uv_pitch, int sw, int sh, int dw, int dh,
-                     bool sharp, bool adaptive, bool p010, unsigned char *dst, unsigned char *device);
+                     bool sharp, bool adaptive, bool compare, bool p010, unsigned char *dst, unsigned char *device);
 int cuda_nv12_wait(int slot);
 const unsigned char *cuda_nv12_data(int slot);
 
 int cuda_i420_launch(int slot, const unsigned char *y, int y_pitch, const unsigned char *u,
                      int u_pitch, const unsigned char *v, int v_pitch, int sw, int sh, int dw,
-                     int dh, bool sharp, bool adaptive, bool p10, unsigned char *dst, unsigned char *device);
+                     int dh, bool sharp, bool adaptive, bool compare, bool p10, unsigned char *dst, unsigned char *device);
 int cuda_i420_wait(int slot);
 const unsigned char *cuda_i420_data(int slot);
 #endif
@@ -352,6 +352,7 @@ struct Dec {
   bool cuda_scale_ok = false;
   bool want_sharp = true;
   bool quality_scale = false;
+  bool have_scaled = false;
   bool first_emitted = false;
   void *nvdec_stream = nullptr;
 
@@ -486,6 +487,7 @@ struct Dec {
       return false;
     const bool down = src->width > dw || src->height > dh;
     const bool sharp = down && want_sharp;
+    const bool compare = sharp && have_scaled && src->pict_type != AV_PICTURE_TYPE_I;
     const int slot = next_slot;
 
     if (gpu_dec && src->format == AV_PIX_FMT_CUDA && src->hw_frames_ctx && src->data[0]) {
@@ -505,7 +507,7 @@ struct Dec {
       if (!uv)
         uv = (const unsigned char *)held->data[0] + (size_t)held->linesize[0] * (size_t)held->height;
       if (!cuda_nv12_launch(slot, nvdec_stream, held->data[0], held->linesize[0], uv, uvpitch,
-                            held->width, held->height, dw, dh, sharp, quality_scale, p010,
+                            held->width, held->height, dw, dh, sharp, quality_scale, compare, p010,
                             direct ? direct->data() : nullptr, device.get())) {
         av_frame_free(&held);
         return false;
@@ -523,7 +525,7 @@ struct Dec {
       const bool p10 = (src->format == AV_PIX_FMT_YUV420P10LE);
       if (!cuda_i420_launch(slot, src->data[0], src->linesize[0], src->data[1], src->linesize[1],
                             src->data[2], src->linesize[2], src->width, src->height, dw, dh,
-                            sharp, quality_scale, p10, direct ? direct->data() : nullptr, device.get()))
+                            sharp, quality_scale, compare, p10, direct ? direct->data() : nullptr, device.get()))
         return false;
       fly[nfly] = Fly{slot, false, nullptr, direct, std::move(device)};
       nfly++;
@@ -556,7 +558,9 @@ struct Dec {
       /* A future GOP must never hold up the one the reader is draining. */
       Picture *direct = cuda_scale_ok ? pool.take_slot(job.active.load()) : nullptr;
       DeviceFrame device = cuda_scale_ok ? pool.take_device(job.active.load()) : DeviceFrame{};
-      if (queue_gpu_scale(fr, direct, std::move(device))) {
+      const bool queued = queue_gpu_scale(fr, direct, std::move(device));
+      have_scaled = queued && (fr->width > dw || fr->height > dh);
+      if (queued) {
         av_frame_unref(fr);
         /* Emit Frame 0 immediately so the encoder starts within ~2 ms; after that keep
          * all 4 async scaler slots pipelined in flight. */
@@ -588,6 +592,8 @@ struct Dec {
 
   void run_gop(GopJob &job, BufPool &pool, std::atomic<int> &buffered, bool flush_after,
                const std::atomic<bool> &stop) {
+    // A different decoder may have handled the previous GOP.
+    have_scaled = false;
     bool ok = true;
     for (;;) {
       AVPacket *pkt = nullptr;
@@ -938,7 +944,8 @@ bool LavcSource::open(const char *path, unsigned out_w, unsigned out_h, bool all
   const bool down = sw > dw || sh > dh;
   const char *resize = !down ? "" : (cuda_ok && motion_quality ? " + CUDA Lanczos3 Y" :
                                    (cuda_ok ? " + GPU bilinear" : " + bilinear"));
-  const char *detail = down && sharp ? " + unsharp" : "";
+  const char *detail = down && sharp
+      ? (cuda_ok && motion_quality ? " + motion-adaptive unsharp" : " + unsharp") : "";
   if (im->hybrid)
     std::snprintf(log_, sizeof(log_),
                   "decode: in-process avcodec, hybrid NVDEC + CPU (%d threads) by closed GOP%s%s",

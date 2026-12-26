@@ -109,6 +109,8 @@ int main() {
               nframes, xvidgpu_backend_name(), g_progress_calls);
 
   g_progress_calls = 0;
+  // Shorter than the lookahead window, including a B-frame reorder delay.
+  job.params.max_bframes = 2;
   job.output_path = "job_quality.avi";
   if (xvidgpu_encode_file_ex(&job, 2u) != -1 ||
       xvidgpu_encode_file_ex(&job, XVIDGPU_MOTION_QUALITY) != 0 ||
@@ -119,6 +121,30 @@ int main() {
   if (run_cmd("ffmpeg -hide_banner -v error -xerror -i job_quality.avi -f null - 2>&1", &dec)) {
     std::fprintf(stderr, "FAIL: motion quality AVI\n%s\n", dec.c_str());
     return 1;
+  }
+  // Wrap the queue, then drain both a limited job and a real EOF.
+  xvidgpu_job ahead = job;
+  ahead.input_path = "job_ahead.yuv";
+  ahead.output_path = "job_ahead.avi";
+  ahead.params.keyint = 100;
+  fp = std::fopen(ahead.input_path, "wb");
+  if (!fp) return 1;
+  for (int i = 0; i < 8; ++i)
+    std::fwrite(yuv.data(), 1, yuv.size(), fp);
+  std::fclose(fp);
+  for (unsigned limit : {1u, 16u, 17u, 31u, 43u}) {
+    ahead.frames = limit;
+    const int count = limit > 40 ? 40 : (int)limit;
+    g_progress_calls = 0;
+    if (xvidgpu_encode_file_ex(&ahead, XVIDGPU_MOTION_QUALITY) != 0 ||
+        g_progress_calls != count ||
+        run_cmd("ffprobe -v error -select_streams v:0 -count_frames "
+                "-show_entries stream=nb_read_frames -of csv=p=0 job_ahead.avi 2>&1",
+                &probe) != 0 || probe.substr(0, probe.find_first_of("\r\n")) != std::to_string(count)) {
+      std::fprintf(stderr, "FAIL: lookahead limit=%u progress=%d probe=%s\n",
+                   limit, g_progress_calls, probe.c_str());
+      return 1;
+    }
   }
   // Actual container decode and downscale. Reuse the process to cover
   // rebuilding the scale tables and returning to an earlier resolution.
